@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}Reports and Analytics{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-4"><h2>Reports & Analytics</h2><a href="{{ url_for('dashboard') }}" class="btn btn-outline-secondary">Dashboard</a></div>
+<div class="row g-3 mb-4">
+{% for label, value in [('Books', report.books), ('Students', report.students), ('Borrowings', report.borrowings), ('Active Loans', report.active_loans), ('Overdue Loans', report.overdue_loans), ('Unpaid Fines', report.unpaid_fines)] %}
+<div class="col-6 col-md-4 col-lg-2"><div class="card shadow-sm p-3 h-100"><small class="text-muted">{{ label }}</small><h4 class="mb-0">{{ value }}</h4></div></div>
+{% endfor %}
+</div>
+<div class="card shadow-sm"><div class="card-body"><h5>Overdue active loans</h5><div class="table-responsive"><table class="table table-hover"><thead><tr><th>Book</th><th>Student</th><th>Due</th><th>Fine</th></tr></thead><tbody>
+{% for transaction in overdue %}<tr><td>{{ transaction.book.title }}</td><td>{{ transaction.student.name }}</td><td>{{ transaction.due_date }}</td><td>₹{{ transaction.fine.amount if transaction.fine else '0.00' }}</td></tr>{% else %}<tr><td colspan="4" class="text-center">No overdue active loans.</td></tr>{% endfor %}
+</tbody></table></div></div></div>
+{% endblock %}

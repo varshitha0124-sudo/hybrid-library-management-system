@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Local SQLite data, backups and demo runtime storage
+data/*.db
+data/*.db-*
+data/backups/
+demo_data/
+demo_uploads/
+instance/
+
+# User-uploaded/private files
+uploads/*
+!uploads/.gitkeep
+
+# IDE and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Protect all database backup files
+*.backup*

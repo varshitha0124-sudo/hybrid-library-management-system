@@ -1,0 +1,114 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Issue Book | Hybrid Library</title>
+
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+</head>
+
+<body class="bg-light">
+
+<nav class="navbar navbar-dark bg-dark px-4">
+    <a class="navbar-brand" href="{{ url_for('dashboard') }}">
+        Hybrid Library
+    </a>
+    <a href="{{ url_for('dashboard') }}" class="btn btn-outline-light">
+        Dashboard
+    </a>
+</nav>
+
+<div class="container py-5">
+
+    <div class="card shadow-sm border-0 p-4 mx-auto" style="max-width: 650px;">
+
+        <h2 class="mb-2">Issue a Book</h2>
+        <p class="text-muted mb-4">
+            Select a registered student and an available book.
+        </p>
+
+        {% with messages = get_flashed_messages(with_categories=true) %}
+            {% for category, message in messages %}
+                <div class="alert alert-{{ category if category in ['success', 'danger', 'warning', 'info'] else 'info' }} alert-dismissible fade show">
+                    {{ message }}
+                    <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+                </div>
+            {% endfor %}
+        {% endwith %}
+
+        {% if students and books %}
+
+            <form method="POST">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+                <div class="mb-3">
+                    <label class="form-label fw-semibold">
+                        Select Student
+                    </label>
+
+                    <select name="student_id" class="form-select" required>
+                        <option value="">Choose a student</option>
+
+                        {% for student in students %}
+                            <option value="{{ student.student_id }}">
+                                {{ student.name }} — {{ student.email }}
+                            </option>
+                        {% endfor %}
+                    </select>
+                </div>
+
+                <div class="mb-3">
+                    <label class="form-label fw-semibold">
+                        Select Book
+                    </label>
+
+                    <select name="book_id" class="form-select" required>
+                        <option value="">Choose a book</option>
+
+                        {% for book in books %}
+                            <option value="{{ book.book_id }}">
+                                {{ book.title }} — {{ book.author }}
+                                ({{ book.available_copies }} available)
+                            </option>
+                        {% endfor %}
+                    </select>
+                </div>
+
+                <div class="alert alert-info">
+                    <strong>Loan Period:</strong> 21 days from the issue date.
+                </div>
+
+                <button type="submit" class="btn btn-primary w-100">
+                    Issue Book
+                </button>
+
+            </form>
+
+        {% else %}
+
+            <div class="alert alert-warning">
+                {% if not students %}
+                    No registered students found. Register a student first.
+                {% endif %}
+
+                {% if not books %}
+                    No available books found in the catalogue.
+                {% endif %}
+            </div>
+
+        {% endif %}
+
+        <a href="{{ url_for('transactions') }}" class="btn btn-outline-secondary w-100 mt-3">
+            View Transactions
+        </a>
+
+    </div>
+
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+
+</body>
+</html>

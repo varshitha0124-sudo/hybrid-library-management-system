@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% block title %}My Borrowings{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-4">
+    <div>
+        <h2>My Borrowings</h2>
+        <p class="text-muted mb-0">Track your issued and returned books.</p>
+    </div>
+    <a href="{{ url_for('books') }}" class="btn btn-outline-primary">Browse Catalogue</a>
+</div>
+
+<div class="card shadow-sm">
+    <div class="table-responsive">
+        <table class="table table-hover mb-0 align-middle">
+            <thead class="table-dark">
+                <tr>
+                    <th>Book</th><th>Issue Date</th><th>Due Date</th>
+                    <th>Return Date</th><th>Status</th><th>Fine</th><th>Action</th>
+                </tr>
+            </thead>
+            <tbody>
+            {% for transaction in borrowings %}
+                <tr>
+                    <td>{{ transaction.book.title if transaction.book else "Book unavailable" }}{% if transaction.book and transaction.book.digital_filename %}<br><a href="{{ url_for('read_book', book_id=transaction.book.book_id) }}" class="small">Digital access</a>{% endif %}</td>
+                    <td>{{ transaction.issue_date }}</td>
+                    <td>{{ transaction.due_date or "N/A" }}</td>
+                    <td>{{ transaction.return_date or "Not returned" }}</td>
+                    <td>
+                        {% if transaction.status == "Issued" %}
+                            <span class="badge bg-warning text-dark">Issued</span>
+                        {% else %}
+                            <span class="badge bg-success">Returned</span>
+                        {% endif %}
+                    </td>
+                    <td>₹{{ transaction.fine.amount if transaction.fine else "0.00" }}</td>
+                    <td>
+                        {% if transaction.status == "Issued" and (transaction.renewal_count or 0) < 2 %}
+                            <form method="POST" action="{{ url_for('renew_book', transaction_id=transaction.transaction_id) }}">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <button class="btn btn-sm btn-outline-primary">Renew</button>
+                            </form>
+                        {% else %}—{% endif %}
+                    </td>
+                </tr>
+            {% else %}
+                <tr><td colspan="7" class="text-center py-4">No borrowing records found.</td></tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}

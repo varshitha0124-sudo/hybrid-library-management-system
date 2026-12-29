@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Read {{ book.title }}{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-3"><div><h2>{{ book.title }}</h2><p class="text-muted mb-0">{{ book.author }}</p></div><a href="{{ url_for('books') }}" class="btn btn-outline-secondary">Catalogue</a></div>
+{% if book.digital_filename.lower().endswith('.pdf') %}
+<div class="ratio ratio-16x9 border rounded mb-3"><iframe src="{{ url_for('download_book', book_id=book.book_id) }}" title="{{ book.title }}"></iframe></div>
+{% elif book.digital_filename.lower().endswith('.epub') %}
+<a href="{{ url_for('read_epub', book_id=book.book_id) }}" class="btn btn-primary mb-3">Open EPUB Reader</a>
+{% elif book.digital_filename.lower().endswith('.txt') %}
+<div class="alert alert-info">TXT documents can be downloaded and read locally.</div>
+{% else %}
+<div class="alert alert-info">This EPUB document can be downloaded to an EPUB-compatible reader.</div>
+{% endif %}
+<div class="card shadow-sm"><div class="card-body"><h5>Reading progress</h5><form method="POST" action="{{ url_for('update_reading_progress', book_id=book.book_id) }}" class="row g-2 align-items-end"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><div class="col-md-4"><label class="form-label">Completed percentage</label><input type="number" min="0" max="100" name="progress_percent" class="form-control" value="{{ progress }}" required></div><div class="col-md-3"><button class="btn btn-primary">Save Progress</button></div></form><div class="progress mt-3"><div class="progress-bar" style="width: {{ progress }}%">{{ progress }}%</div></div></div></div>
+{% endblock %}

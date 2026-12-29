@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block title %}Library Fines{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-4">
+    <div>
+        <h2>Automatic Overdue Fines</h2>
+        <p class="text-muted mb-0">Fines are calculated at ₹2 per overdue day after a 2-day grace period.</p>
+    </div>
+    <a href="{{ url_for('dashboard') }}" class="btn btn-outline-secondary">Dashboard</a>
+</div>
+<div class="card shadow-sm">
+    <div class="table-responsive">
+        <table class="table table-hover mb-0 align-middle">
+            <thead class="table-dark"><tr><th>Book</th><th>Student</th><th>Due Date</th><th>Amount</th><th>Status</th><th>Action</th></tr></thead>
+            <tbody>
+            {% for fine in fines %}
+                <tr>
+                    <td>{{ fine.transaction.book.title if fine.transaction.book else "Book unavailable" }}</td>
+                    <td>{{ fine.transaction.student.name if fine.transaction.student else "Student unavailable" }}</td>
+                    <td>{{ fine.transaction.due_date }}</td>
+                    <td>₹{{ fine.amount }}</td>
+                    <td>{% if fine.paid %}<span class="badge bg-success">Paid</span>{% else %}<span class="badge bg-danger">Unpaid</span>{% endif %}</td>
+                    <td>
+                    {% if not fine.paid and current_user.role in ["super_admin", "finance_admin"] %}
+                        <form method="POST" action="{{ url_for('pay_fine', fine_id=fine.fine_id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn btn-sm btn-success">Record Payment</button></form>
+                    {% else %}—{% endif %}
+                    </td>
+                </tr>
+            {% else %}
+                <tr><td colspan="6" class="text-center py-4">No overdue fines found.</td></tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}

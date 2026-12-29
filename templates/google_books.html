@@ -1,0 +1,207 @@
+{% extends "base.html" %}
+{% block content %}
+
+<div class="container mt-4">
+
+    <h2 class="mb-3">Google Books Search</h2>
+
+    <p class="text-muted">
+        Search books using title, author or ISBN.
+    </p>
+
+    <form method="GET" action="{{ url_for('google_books') }}" class="mb-4">
+
+        <div class="input-group">
+
+            <input
+                type="text"
+                name="search"
+                class="form-control"
+                placeholder="Enter book title, author or ISBN"
+                value="{{ search }}"
+                required
+            >
+
+            <button type="submit" class="btn btn-primary">
+                Search Books
+            </button>
+
+        </div>
+
+    </form>
+
+    {% if error %}
+
+        <div class="alert alert-danger">
+            {{ error }}
+        </div>
+
+    {% endif %}
+
+    {% if search and not results and not error %}
+
+        <div class="alert alert-info">
+            No books found. Try another search.
+        </div>
+
+    {% endif %}
+
+    <div class="row">
+
+        {% for book in results %}
+
+            <div class="col-md-6 col-lg-4 mb-4">
+
+                <div class="card h-100 shadow-sm">
+
+                    {% if book.cover_url %}
+
+                        <img
+                            src="{{ book.cover_url }}"
+                            class="card-img-top p-3"
+                            alt="Book cover"
+                            style="height: 220px; object-fit: contain;"
+                        >
+
+                    {% endif %}
+
+                    <div class="card-body">
+
+                        <h5 class="card-title">
+                            {{ book.title }}
+                        </h5>
+
+                        <p class="mb-1">
+                            <strong>Author:</strong>
+                            {{ book.author }}
+                        </p>
+
+                        <p class="mb-1">
+                            <strong>ISBN:</strong>
+                            {{ book.isbn or "Not available" }}
+                        </p>
+
+                        <p class="mb-1">
+                            <strong>Publisher:</strong>
+                            {{ book.publisher or "Not available" }}
+                        </p>
+
+                        <p class="mb-1">
+                            <strong>Year:</strong>
+                            {{ book.publication_year or "Not available" }}
+                        </p>
+
+                        <p class="mb-2">
+                            <strong>Category:</strong>
+                            {{ book.category or "Not available" }}
+                        </p>
+
+                        {% if book.description %}
+
+                            <details class="mb-3">
+
+                                <summary>
+                                    View Description
+                                </summary>
+
+                                <p class="mt-2">
+                                    {{ book.description }}
+                                </p>
+
+                            </details>
+
+                        {% endif %}
+
+                        <form
+                            method="POST"
+                            action="{{ url_for('add_google_book') }}"
+                        >
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+                            <input
+                                type="hidden"
+                                name="title"
+                                value="{{ book.title }}"
+                            >
+
+                            <input
+                                type="hidden"
+                                name="author"
+                                value="{{ book.author }}"
+                            >
+
+                            <input
+                                type="hidden"
+                                name="isbn"
+                                value="{{ book.isbn }}"
+                            >
+
+                            <input
+                                type="hidden"
+                                name="publisher"
+                                value="{{ book.publisher }}"
+                            >
+
+                            <input
+                                type="hidden"
+                                name="publication_year"
+                                value="{{ book.publication_year }}"
+                            >
+
+                            <input
+                                type="hidden"
+                                name="category"
+                                value="{{ book.category }}"
+                            >
+
+                            <input
+                                type="hidden"
+                                name="description"
+                                value="{{ book.description }}"
+                            >
+
+                            <input
+                                type="hidden"
+                                name="cover_url"
+                                value="{{ book.cover_url }}"
+                            >
+
+                            <label class="form-label">
+                                Number of Physical Copies
+                            </label>
+
+                            <input
+                                type="number"
+                                name="copies"
+                                class="form-control mb-3"
+                                min="1"
+                                value="1"
+                                required
+                            >
+
+                            <button
+                                type="submit"
+                                class="btn btn-success w-100"
+                            >
+                                Add to Catalogue
+                            </button>
+
+                        </form>
+
+                    </div>
+
+                </div>
+
+            </div>
+
+        {% endfor %}
+
+    </div>
+
+    <a href="{{ url_for('books') }}" class="btn btn-secondary mt-3">
+        Back to Catalogue
+    </a>
+
+</div>
+
+{% endblock %}

@@ -1,0 +1,1679 @@
+
+from pathlib import Path
+from datetime import date, timedelta
+from urllib.request import urlopen
+from urllib.parse import quote
+from decimal import Decimal
+from uuid import uuid4
+import json
+import os
+import sqlite3
+import shutil
+import tempfile
+import zipfile
+import secrets
+import mimetypes
+from html.parser import HTMLParser
+from xml.etree import ElementTree
+
+from flask import (
+    Flask,
+    render_template,
+    request,
+    redirect,
+    url_for,
+    flash,
+    send_from_directory,
+    send_file
+)
+
+from flask_login import (
+    LoginManager,
+    login_user,
+    logout_user,
+    login_required,
+    current_user
+)
+from werkzeug.utils import secure_filename
+from src.extensions import csrf, db, login_manager
+
+
+# =====================================================
+# 1. PROJECT DIRECTORIES
+# =====================================================
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = Path(os.getenv("LIBRARY_DATA_DIR", BASE_DIR / "data"))
+UPLOAD_DIR = Path(os.getenv("LIBRARY_UPLOAD_DIR", BASE_DIR / "uploads"))
+DIGITAL_BOOK_DIR = UPLOAD_DIR / "books"
+BACKUP_DIR = DATA_DIR / "backups"
+
+DATA_DIR.mkdir(exist_ok=True)
+UPLOAD_DIR.mkdir(exist_ok=True)
+DIGITAL_BOOK_DIR.mkdir(parents=True, exist_ok=True)
+BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+
+
+# =====================================================
+# 2. FLASK APPLICATION
+# =====================================================
+
+app = Flask(__name__)
+
+app.config["SECRET_KEY"] = os.getenv(
+    "LIBRARY_SECRET_KEY",
+    "development-secret-change-me"
+)
+
+app.config["SQLALCHEMY_DATABASE_URI"] = (
+    f"sqlite:///{(DATA_DIR / 'library.db').as_posix()}"
+)
+
+app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+app.config["UPLOAD_FOLDER"] = str(UPLOAD_DIR)
+app.config["MAX_CONTENT_LENGTH"] = 50 * 1024 * 1024
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["SESSION_COOKIE_SECURE"] = os.getenv("LIBRARY_COOKIE_SECURE", "0") == "1"
+app.config["DEMO_MODE"] = os.getenv("LIBRARY_DEMO_MODE", "0") == "1"
+
+
+# =====================================================
+# 3. DATABASE AND LOGIN MANAGER
+# =====================================================
+
+db.init_app(app)
+
+login_manager.init_app(app)
+login_manager.login_view = "login"
+csrf.init_app(app)
+
+
+# Import models only after db initialization
+from src.authentication import User
+from src.models import (
+    Book, Student, Transaction, Fine, Reservation, ReadingProgress, AuditLog
+)
+from src import models
+
+
+@login_manager.user_loader
+def load_user(user_id):
+    return db.session.get(User, int(user_id))
+
+
+# =====================================================
+# 4. DATABASE TABLES AND MIGRATIONS
+# =====================================================
+
+with app.app_context():
+
+    db.create_all()
+
+    inspector = db.inspect(db.engine)
+
+    # Add missing columns to books table
+    book_columns = [
+        column["name"]
+        for column in inspector.get_columns("books")
+    ]
+
+    new_book_columns = {
+        "isbn": "VARCHAR(30)",
+        "publisher": "VARCHAR(200)",
+        "publication_year": "VARCHAR(10)",
+        "category": "VARCHAR(100)",
+        "description": "TEXT",
+        "cover_url": "VARCHAR(500)",
+        "digital_filename": "VARCHAR(255)",
+        "digital_original_name": "VARCHAR(255)"
+    }
+
+    with db.engine.begin() as connection:
+
+        for column_name, column_type in new_book_columns.items():
+
+            if column_name not in book_columns:
+
+                connection.execute(
+                    db.text(
+                        f"ALTER TABLE books ADD COLUMN {column_name} {column_type}"
+                    )
+                )
+
+    student_columns = [column["name"] for column in inspector.get_columns("students")]
+    new_student_columns = {
+        "verification_status": "VARCHAR(20) DEFAULT 'Pending'",
+        "external_id": "VARCHAR(100)",
+        "verified_at": "VARCHAR(25)"
+    }
+    with db.engine.begin() as connection:
+        for column_name, column_type in new_student_columns.items():
+            if column_name not in student_columns:
+                connection.execute(db.text(
+                    f"ALTER TABLE students ADD COLUMN {column_name} {column_type}"
+                ))
+        connection.execute(db.text(
+            "UPDATE students SET verification_status = 'Pending' "
+            "WHERE verification_status IS NULL"
+        ))
+        connection.execute(db.text(
+            "UPDATE students SET verification_status = 'Verified' "
+            "WHERE email IN (SELECT email FROM users)"
+        ))
+
+
+    # Add due_date to transactions if missing
+    transaction_columns = [
+        column["name"]
+        for column in inspector.get_columns("transactions")
+    ]
+
+    with db.engine.begin() as connection:
+
+        if "due_date" not in transaction_columns:
+
+            connection.execute(
+                db.text(
+                    "ALTER TABLE transactions ADD COLUMN due_date VARCHAR"
+                )
+            )
+
+        connection.execute(
+            db.text(
+                """
+                UPDATE transactions
+                SET due_date = date(issue_date, '+21 days')
+                WHERE due_date IS NULL
+                """
+            )
+        )
+
+    if "renewal_count" not in transaction_columns:
+        with db.engine.begin() as connection:
+            connection.execute(db.text(
+                "ALTER TABLE transactions ADD COLUMN renewal_count INTEGER DEFAULT 0"
+            ))
+            connection.execute(db.text(
+                "UPDATE transactions SET renewal_count = 0 WHERE renewal_count IS NULL"
+            ))
+
+
+def _overdue_amount(transaction):
+    """Return the current automatic fine for a transaction."""
+    if not transaction.due_date:
+        return Decimal("0.00")
+
+    try:
+        due_date = date.fromisoformat(str(transaction.due_date))
+    except ValueError:
+        return Decimal("0.00")
+
+    end_date = date.today()
+    if transaction.return_date:
+        try:
+            end_date = date.fromisoformat(str(transaction.return_date))
+        except ValueError:
+            end_date = date.today()
+
+    overdue_days = max((end_date - due_date).days - GRACE_PERIOD_DAYS, 0)
+    return Decimal(overdue_days) * FINE_PER_DAY
+
+
+def _sync_overdue_fines(transactions):
+    """Create/update fine records without changing loan or book records."""
+    for transaction in transactions:
+        amount = _overdue_amount(transaction)
+        if amount <= 0:
+            continue
+
+        fine = Fine.query.filter_by(transaction_id=transaction.transaction_id).first()
+        if fine is None:
+            fine = Fine(
+                transaction_id=transaction.transaction_id,
+                amount=amount,
+                created_at=date.today().isoformat()
+            )
+            db.session.add(fine)
+        elif not fine.paid:
+            fine.amount = amount
+
+    db.session.commit()
+
+
+def _role_required(*roles):
+    return current_user.is_authenticated and current_user.role in roles
+
+
+def _audit(action, target_user_id=None, details=""):
+    """Record an account-management event without storing passwords."""
+    db.session.add(AuditLog(
+        actor_user_id=current_user.user_id if current_user.is_authenticated else None,
+        target_user_id=target_user_id,
+        action=action,
+        details=details,
+        created_at=date.today().isoformat(),
+    ))
+
+
+LOAN_PERIOD_DAYS = 21
+GRACE_PERIOD_DAYS = 2
+FINE_PER_DAY = Decimal("2.00")
+MAX_RENEWALS = 2
+
+
+def _current_student():
+    if current_user.role != "student":
+        return None
+    return Student.query.filter_by(email=current_user.email).first()
+
+
+class _TextExtractor(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+
+    def handle_data(self, data):
+        if data.strip():
+            self.parts.append(data.strip())
+
+
+def _extract_epub_text(path):
+    with zipfile.ZipFile(path) as archive:
+        container = ElementTree.fromstring(archive.read("META-INF/container.xml"))
+        rootfile = next(iter(container.iter("{urn:oasis:names:tc:opendocument:xmlns:container}rootfile")))
+        opf_path = rootfile.attrib["full-path"]
+        opf = ElementTree.fromstring(archive.read(opf_path))
+        namespace = {"opf": "http://www.idpf.org/2007/opf"}
+        manifest = {
+            item.attrib["id"]: item.attrib["href"]
+            for item in opf.findall("opf:manifest/opf:item", namespace)
+        }
+        spine_ids = [item.attrib["idref"] for item in opf.findall("opf:spine/opf:itemref", namespace)]
+        base = Path(opf_path).parent
+        extractor = _TextExtractor()
+        for item_id in spine_ids:
+            href = manifest.get(item_id)
+            if not href:
+                continue
+            member = str((base / href).as_posix())
+            if member in archive.namelist():
+                extractor.feed(archive.read(member).decode("utf-8", errors="replace"))
+    return "\n\n".join(extractor.parts)
+
+
+# =====================================================
+# 5. HOME
+# =====================================================
+
+@app.route("/")
+def home():
+
+    if current_user.is_authenticated:
+        return redirect(url_for("dashboard"))
+
+    return redirect(url_for("login"))
+
+
+# =====================================================
+# 6. STUDENT REGISTRATION
+# =====================================================
+
+@app.route("/register", methods=["GET", "POST"])
+def register():
+
+    if request.method == "POST":
+
+        name = request.form.get("name", "").strip()
+        email = request.form.get("email", "").strip().lower()
+        password = request.form.get("password", "")
+
+        if not name or not email or not password:
+
+            flash("All fields are required.", "warning")
+            return redirect(url_for("register"))
+
+        if len(password) < 8:
+
+            flash("Password must contain at least 8 characters.", "warning")
+            return redirect(url_for("register"))
+
+        existing_user = User.query.filter_by(email=email).first()
+
+        if existing_user:
+
+            flash("Email is already registered.", "danger")
+            return redirect(url_for("register"))
+
+        user = User(
+            name=name,
+            email=email,
+            role="student"
+        )
+
+        user.set_password(password)
+
+        student = Student(
+            name=name,
+            email=email
+        )
+
+        db.session.add(user)
+        db.session.add(student)
+        db.session.commit()
+
+        flash("Registration successful. Please log in.", "success")
+
+        return redirect(url_for("login"))
+
+    return render_template("register.html")
+
+
+@app.route("/setup/super-admin", methods=["GET", "POST"])
+def setup_super_admin():
+    if app.config["DEMO_MODE"]:
+        return "Super Admin setup is disabled in the public demo environment.", 404
+
+    if User.query.filter_by(role="super_admin").first():
+        return "Super Admin setup is already complete.", 404
+
+    setup_token = os.getenv("SUPER_ADMIN_SETUP_TOKEN")
+    if not setup_token:
+        return "Super Admin setup is disabled until SUPER_ADMIN_SETUP_TOKEN is configured.", 503
+
+    if request.method == "POST":
+        supplied_token = request.form.get("setup_token", "")
+        name = request.form.get("name", "").strip()
+        email = request.form.get("email", "").strip().lower()
+        password = request.form.get("password", "")
+        if not secrets.compare_digest(supplied_token, setup_token):
+            flash("Invalid setup token.", "danger")
+        elif not name or not email or len(password) < 12:
+            flash("Name, email and a password of at least 12 characters are required.", "warning")
+        elif User.query.filter_by(email=email).first():
+            flash("Email is already registered.", "danger")
+        else:
+            user = User(name=name, email=email, role="super_admin", is_active=True)
+            user.set_password(password)
+            db.session.add(user)
+            db.session.commit()
+            flash("Super Admin created. You can now log in.", "success")
+            return redirect(url_for("login"))
+    return render_template("setup_super_admin.html")
+
+
+# =====================================================
+# 7. LOGIN
+# =====================================================
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+
+    if current_user.is_authenticated:
+        return redirect(url_for("dashboard"))
+
+    if request.method == "POST":
+
+        email = request.form.get("email", "").strip().lower()
+        password = request.form.get("password", "")
+
+        user = User.query.filter_by(email=email).first()
+
+        student = Student.query.filter_by(email=email).first()
+        if user and user.is_active and user.check_password(password):
+            if user.role == "student" and student and student.verification_status != "Verified":
+                flash("Your student account is awaiting verification.", "warning")
+                return render_template("login.html")
+
+            login_user(user)
+
+            return redirect(url_for("dashboard"))
+
+        flash("Invalid email or password.", "danger")
+
+    return render_template("login.html")
+
+
+@app.route("/account", methods=["GET", "POST"])
+@login_required
+def account():
+    if request.method == "POST":
+        name = request.form.get("name", "").strip()
+        email = request.form.get("email", "").strip().lower()
+        current_password = request.form.get("current_password", "")
+        new_password = request.form.get("new_password", "")
+        if not name or not email:
+            flash("Name and email are required.", "warning")
+            return redirect(url_for("account"))
+        existing = User.query.filter_by(email=email).first()
+        if existing and existing.user_id != current_user.user_id:
+            flash("That email is already in use.", "danger")
+            return redirect(url_for("account"))
+        if new_password:
+            if not current_user.check_password(current_password) or len(new_password) < 8:
+                flash("Current password is invalid or the new password is too short.", "danger")
+                return redirect(url_for("account"))
+            current_user.set_password(new_password)
+        old_email = current_user.email
+        current_user.name = name
+        current_user.email = email
+        linked_student = Student.query.filter_by(email=old_email).first()
+        if linked_student:
+            linked_student.name = name
+            linked_student.email = email
+        db.session.commit()
+        flash("Account updated successfully.", "success")
+        return redirect(url_for("account"))
+    return render_template("account.html", user=current_user)
+
+
+# =====================================================
+# 8. USER MANAGEMENT
+# =====================================================
+
+def _temporary_password():
+    return secrets.token_urlsafe(12)
+
+
+@app.route("/admin/users")
+@login_required
+def manage_users():
+    if current_user.role != "super_admin":
+        flash("Only the Super Admin can manage staff accounts.", "danger")
+        return redirect(url_for("dashboard"))
+    users = User.query.order_by(User.role, User.name).all()
+    return render_template("admin_users.html", users=users)
+
+
+@app.route("/admin/users/create-librarian", methods=["POST"])
+@login_required
+def create_librarian():
+    if current_user.role != "super_admin":
+        flash("Only the Super Admin can create librarian accounts.", "danger")
+        return redirect(url_for("dashboard"))
+    name = request.form.get("name", "").strip()
+    email = request.form.get("email", "").strip().lower()
+    if not name or not email or "@" not in email:
+        flash("A valid name and email address are required.", "warning")
+        return redirect(url_for("manage_users"))
+    if User.query.filter_by(email=email).first():
+        flash("That email address is already registered.", "danger")
+        return redirect(url_for("manage_users"))
+    temporary_password = _temporary_password()
+    user = User(name=name, email=email, role="librarian", is_active=True)
+    user.set_password(temporary_password)
+    db.session.add(user)
+    db.session.flush()
+    _audit("librarian_created", user.user_id, f"Created librarian account for {email}")
+    db.session.commit()
+    flash(f"Librarian created. Temporary password: {temporary_password}", "success")
+    return redirect(url_for("manage_users"))
+
+
+@app.route("/admin/users/<int:user_id>/toggle", methods=["POST"])
+@login_required
+def toggle_user(user_id):
+    if current_user.role != "super_admin":
+        flash("Only the Super Admin can change account status.", "danger")
+        return redirect(url_for("dashboard"))
+    user = db.session.get(User, user_id)
+    if not user or user.role != "librarian":
+        flash("Only librarian accounts can be activated or deactivated here.", "warning")
+        return redirect(url_for("manage_users"))
+    user.is_active = not user.is_active
+    _audit("librarian_activated" if user.is_active else "librarian_deactivated", user.user_id)
+    db.session.commit()
+    flash(f"Librarian account {'activated' if user.is_active else 'deactivated'}.", "success")
+    return redirect(url_for("manage_users"))
+
+
+@app.route("/admin/users/<int:user_id>/reset-password", methods=["POST"])
+@login_required
+def reset_user_password(user_id):
+    if current_user.role != "super_admin":
+        flash("Only the Super Admin can reset staff passwords.", "danger")
+        return redirect(url_for("dashboard"))
+    user = db.session.get(User, user_id)
+    if not user or user.role != "librarian":
+        flash("Only librarian passwords can be reset here.", "warning")
+        return redirect(url_for("manage_users"))
+    temporary_password = _temporary_password()
+    user.set_password(temporary_password)
+    _audit("librarian_password_reset", user.user_id)
+    db.session.commit()
+    flash(f"Temporary password for {user.email}: {temporary_password}", "success")
+    return redirect(url_for("manage_users"))
+
+
+# =====================================================
+# 9. DASHBOARD
+# =====================================================
+
+@app.route("/dashboard")
+@login_required
+def dashboard():
+
+    total_books = Book.query.count()
+    available_copies = db.session.query(
+        db.func.coalesce(db.func.sum(Book.available_copies), 0)
+    ).scalar()
+    active_loans = Transaction.query.filter_by(status="Issued").count()
+    student = Student.query.filter_by(email=current_user.email).first()
+    student_loans = Transaction.query.filter_by(
+        student_id=student.student_id,
+        status="Issued"
+    ).count() if current_user.role == "student" and student else 0
+
+    return render_template(
+        "dashboard.html",
+        user=current_user,
+        total_books=total_books,
+        available_copies=available_copies,
+        active_loans=active_loans,
+        student_loans=student_loans
+    )
+
+
+@app.route("/my-borrowings")
+@login_required
+def my_borrowings():
+    if current_user.role != "student":
+        flash("This page is available to students only.", "warning")
+        return redirect(url_for("dashboard"))
+
+    student = Student.query.filter_by(email=current_user.email).first()
+    borrowing_list = []
+    if student:
+        borrowing_list = Transaction.query.filter_by(
+            student_id=student.student_id
+        ).order_by(Transaction.transaction_id.desc()).all()
+        _sync_overdue_fines(borrowing_list)
+
+    return render_template(
+        "my_borrowings.html",
+        borrowings=borrowing_list,
+        today=date.today()
+    )
+
+
+# =====================================================
+# 9. BOOK CATALOGUE AND SEARCH
+# =====================================================
+
+@app.route("/books")
+@login_required
+def books():
+
+    search = request.args.get("search", "").strip()
+    title = request.args.get("title", "").strip()
+    author = request.args.get("author", "").strip()
+    isbn = request.args.get("isbn", "").strip()
+    category = request.args.get("category", "").strip()
+    page = request.args.get("page", 1, type=int) or 1
+    filters = []
+    if search:
+        filters.append(db.or_(
+            Book.title.ilike(f"%{search}%"),
+            Book.author.ilike(f"%{search}%"),
+            Book.isbn.ilike(f"%{search}%"),
+            Book.category.ilike(f"%{search}%")
+        ))
+    if title:
+        filters.append(Book.title.ilike(f"%{title}%"))
+    if author:
+        filters.append(Book.author.ilike(f"%{author}%"))
+    if isbn:
+        filters.append(Book.isbn.ilike(f"%{isbn}%"))
+    if category:
+        filters.append(Book.category.ilike(f"%{category}%"))
+
+    query = Book.query
+    if filters:
+        query = query.filter(*filters)
+    book_page = query.order_by(Book.book_id).paginate(page=page, per_page=9, error_out=False)
+
+    return render_template(
+        "books.html",
+        books=book_page.items,
+        book_page=book_page,
+        search=search,
+        title=title,
+        author=author,
+        isbn=isbn,
+        category=category
+    )
+
+
+# =====================================================
+# 10. ADD BOOK
+# =====================================================
+
+@app.route("/add-book", methods=["GET", "POST"])
+@login_required
+def add_book():
+
+    if current_user.role not in ["super_admin", "librarian"]:
+
+        flash("You are not authorized to add books.", "danger")
+        return redirect(url_for("dashboard"))
+
+    if request.method == "POST":
+
+        title = request.form.get("title", "").strip()
+        author = request.form.get("author", "").strip()
+        copies = request.form.get("copies", type=int)
+
+        if not title or not author or copies is None or copies <= 0:
+
+            flash("Please enter valid book details.", "warning")
+            return redirect(url_for("add_book"))
+
+        book = Book(
+            title=title,
+            author=author,
+            total_copies=copies,
+            available_copies=copies
+        )
+
+        db.session.add(book)
+        db.session.commit()
+
+        flash("Book added successfully!", "success")
+
+        return redirect(url_for("books"))
+
+    return render_template("add_book.html")
+
+
+# =====================================================
+# 11. EDIT BOOK
+# =====================================================
+
+@app.route("/edit-book/<int:book_id>", methods=["GET", "POST"])
+@login_required
+def edit_book(book_id):
+
+    if current_user.role not in ["super_admin", "librarian"]:
+
+        flash("You are not authorized to edit books.", "danger")
+        return redirect(url_for("dashboard"))
+
+    book = db.session.get(Book, book_id)
+
+    if not book:
+
+        flash("Book not found.", "warning")
+        return redirect(url_for("books"))
+
+    if request.method == "POST":
+
+        title = request.form.get("title", "").strip()
+        author = request.form.get("author", "").strip()
+        copies = request.form.get("copies", "").strip()
+
+        if not title or not author or not copies:
+
+            flash("All fields are required.", "warning")
+            return redirect(url_for("edit_book", book_id=book_id))
+
+        try:
+
+            copies = int(copies)
+
+            if copies < 1:
+                raise ValueError
+
+        except ValueError:
+
+            flash("Copies must be a positive number.", "warning")
+            return redirect(url_for("edit_book", book_id=book_id))
+
+        borrowed_copies = book.total_copies - book.available_copies
+
+        if copies < borrowed_copies:
+
+            flash(
+                "Total copies cannot be less than currently borrowed copies.",
+                "danger"
+            )
+
+            return redirect(url_for("edit_book", book_id=book_id))
+
+        book.title = title
+        book.author = author
+        book.total_copies = copies
+        book.available_copies = copies - borrowed_copies
+        book.isbn = request.form.get("isbn", "").strip() or None
+        book.publisher = request.form.get("publisher", "").strip() or None
+        book.publication_year = request.form.get("publication_year", "").strip() or None
+        book.category = request.form.get("category", "").strip() or None
+        book.description = request.form.get("description", "").strip() or None
+        book.cover_url = request.form.get("cover_url", "").strip() or None
+
+        db.session.commit()
+
+        flash("Book updated successfully.", "success")
+
+        return redirect(url_for("books"))
+
+    return render_template(
+        "edit_book.html",
+        book=book
+    )
+
+
+ALLOWED_DIGITAL_EXTENSIONS = {"pdf", "epub", "txt", "doc", "docx", "odt"}
+DIGITAL_MIME_TYPES = {
+    "pdf": "application/pdf",
+    "epub": "application/epub+zip",
+    "txt": "text/plain; charset=utf-8",
+    "doc": "application/msword",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "odt": "application/vnd.oasis.opendocument.text",
+}
+
+
+def _validate_digital_file(path, extension):
+    """Validate basic file signatures and ZIP structure before publishing a file."""
+    if not path.is_file() or path.stat().st_size == 0:
+        return False
+    with path.open("rb") as stream:
+        header = stream.read(8)
+    if extension == "pdf":
+        return header.startswith(b"%PDF-")
+    if extension in {"epub", "docx", "odt"}:
+        if not header.startswith(b"PK"):
+            return False
+        try:
+            with zipfile.ZipFile(path) as archive:
+                if archive.testzip() is not None:
+                    return False
+                if extension == "epub" and "META-INF/container.xml" not in archive.namelist():
+                    return False
+        except (OSError, zipfile.BadZipFile):
+            return False
+    return True
+
+
+@app.route("/upload-digital-book/<int:book_id>", methods=["POST"])
+@login_required
+def upload_digital_book(book_id):
+    if not _role_required("super_admin", "librarian"):
+        flash("You are not authorized to upload digital books.", "danger")
+        return redirect(url_for("dashboard"))
+
+    book = db.session.get(Book, book_id)
+    upload = request.files.get("digital_book")
+    if not book or not upload or not upload.filename:
+        flash("Select a digital book file to upload.", "warning")
+        return redirect(url_for("books"))
+
+    original_name = secure_filename(upload.filename)
+    extension = original_name.rsplit(".", 1)[-1].lower() if "." in original_name else ""
+    if extension not in ALLOWED_DIGITAL_EXTENSIONS:
+        flash("Supported digital documents: PDF, EPUB, TXT, DOC, DOCX and ODT.", "warning")
+        return redirect(url_for("books"))
+
+    stored_name = f"{uuid4().hex}.{extension}"
+    stored_path = DIGITAL_BOOK_DIR / stored_name
+    upload.save(stored_path)
+    if not _validate_digital_file(stored_path, extension):
+        stored_path.unlink(missing_ok=True)
+        flash("The uploaded file is invalid or does not match its extension.", "warning")
+        return redirect(url_for("books"))
+    book.digital_filename = stored_name
+    book.digital_original_name = original_name
+    db.session.commit()
+
+    flash("Digital book uploaded successfully.", "success")
+    return redirect(url_for("books"))
+
+
+@app.route("/download-book/<int:book_id>")
+@login_required
+def download_book(book_id):
+    if current_user.role != "student":
+        flash("Digital books are available through the student portal.", "warning")
+        return redirect(url_for("dashboard"))
+
+    book = db.session.get(Book, book_id)
+    if not book or not book.digital_filename:
+        flash("No digital copy is available for this book.", "warning")
+        return redirect(url_for("books"))
+
+    file_path = (DIGITAL_BOOK_DIR / book.digital_filename).resolve()
+    try:
+        file_path.relative_to(DIGITAL_BOOK_DIR.resolve())
+    except ValueError:
+        flash("The digital file path is invalid.", "danger")
+        return redirect(url_for("books"))
+    if not file_path.is_file():
+        flash("The digital file is unavailable.", "warning")
+        return redirect(url_for("books"))
+    extension = file_path.suffix.lower().lstrip(".")
+    mimetype = DIGITAL_MIME_TYPES.get(extension, mimetypes.guess_type(file_path.name)[0])
+    return send_file(
+        file_path,
+        mimetype=mimetype,
+        as_attachment=extension not in {"pdf"},
+        download_name=book.digital_original_name or file_path.name,
+    )
+
+
+@app.route("/read-book/<int:book_id>")
+@login_required
+def read_book(book_id):
+    if current_user.role != "student":
+        flash("Online reading is available through the student portal.", "warning")
+        return redirect(url_for("dashboard"))
+    book = db.session.get(Book, book_id)
+    if not book or not book.digital_filename:
+        flash("No digital copy is available for this book.", "warning")
+        return redirect(url_for("books"))
+    student = _current_student()
+    progress = ReadingProgress.query.filter_by(
+        book_id=book_id, student_id=student.student_id
+    ).first() if student else None
+    return render_template("reader.html", book=book, progress=progress.progress_percent if progress else 0)
+
+
+@app.route("/read-epub/<int:book_id>")
+@login_required
+def read_epub(book_id):
+    if current_user.role != "student":
+        flash("Online reading is available through the student portal.", "warning")
+        return redirect(url_for("dashboard"))
+    book = db.session.get(Book, book_id)
+    if not book or not book.digital_filename or not book.digital_filename.lower().endswith(".epub"):
+        flash("This book does not have a readable EPUB copy.", "warning")
+        return redirect(url_for("books"))
+    file_path = DIGITAL_BOOK_DIR / book.digital_filename
+    try:
+        content = _extract_epub_text(file_path)
+    except (OSError, KeyError, ValueError, ElementTree.ParseError, zipfile.BadZipFile):
+        flash("The EPUB could not be opened safely. Download it instead.", "warning")
+        return redirect(url_for("download_book", book_id=book_id))
+    return render_template("epub_reader.html", book=book, content=content)
+
+
+@app.route("/reading-progress/<int:book_id>", methods=["POST"])
+@login_required
+def update_reading_progress(book_id):
+    if current_user.role != "student":
+        flash("Only students can update reading progress.", "danger")
+        return redirect(url_for("dashboard"))
+    student = _current_student()
+    book = db.session.get(Book, book_id)
+    try:
+        progress_percent = max(0, min(100, int(request.form.get("progress_percent", 0))))
+    except (TypeError, ValueError):
+        progress_percent = 0
+    if not student or not book:
+        flash("Book or student was not found.", "warning")
+        return redirect(url_for("books"))
+    progress = ReadingProgress.query.filter_by(
+        book_id=book_id, student_id=student.student_id
+    ).first()
+    if progress is None:
+        progress = ReadingProgress(
+            book_id=book_id, student_id=student.student_id,
+            progress_percent=progress_percent,
+            updated_at=date.today().isoformat()
+        )
+        db.session.add(progress)
+    else:
+        progress.progress_percent = progress_percent
+        progress.updated_at = date.today().isoformat()
+    db.session.commit()
+    flash("Reading progress saved.", "success")
+    return redirect(url_for("read_book", book_id=book_id))
+
+
+# =====================================================
+# 12. DELETE BOOK
+# =====================================================
+
+@app.route("/delete-book/<int:book_id>", methods=["POST"])
+@login_required
+def delete_book(book_id):
+
+    if app.config["DEMO_MODE"]:
+        flash("Book deletion is disabled in the public demo environment.", "warning")
+        return redirect(url_for("books"))
+
+    if current_user.role not in ["super_admin", "librarian"]:
+
+        flash("You are not authorized to delete books.", "danger")
+        return redirect(url_for("dashboard"))
+
+    book = db.session.get(Book, book_id)
+
+    if not book:
+
+        flash("Book not found.", "warning")
+        return redirect(url_for("books"))
+
+    existing_transaction = Transaction.query.filter_by(
+        book_id=book_id
+    ).first()
+
+    if existing_transaction:
+
+        flash(
+            "This book has transaction history and cannot be deleted.",
+            "danger"
+        )
+
+        return redirect(url_for("books"))
+
+    db.session.delete(book)
+    db.session.commit()
+
+    flash("Book deleted successfully.", "success")
+
+    return redirect(url_for("books"))
+
+
+# =====================================================
+# 13. VIEW STUDENTS
+# =====================================================
+
+@app.route("/students")
+@login_required
+def students():
+
+    if current_user.role not in ["super_admin", "librarian"]:
+
+        flash("You are not authorized to view students.", "danger")
+        return redirect(url_for("dashboard"))
+
+    student_list = Student.query.order_by(
+        Student.student_id
+    ).all()
+
+    return render_template(
+        "students.html",
+        students=student_list
+    )
+
+
+@app.route("/students/<int:student_id>/verification", methods=["POST"])
+@login_required
+def update_student_verification(student_id):
+    if not _role_required("super_admin", "librarian"):
+        flash("You are not authorized to verify students.", "danger")
+        return redirect(url_for("dashboard"))
+
+    student = db.session.get(Student, student_id)
+    status = request.form.get("status", "Pending")
+    if not student or status not in {"Pending", "Verified", "Rejected"}:
+        flash("Invalid student verification request.", "warning")
+        return redirect(url_for("students"))
+
+    name = request.form.get("name", "").strip()
+    email = request.form.get("email", "").strip().lower()
+    if not name or not email:
+        flash("Student name and email are required.", "warning")
+        return redirect(url_for("students"))
+
+    linked_user = User.query.filter_by(email=student.email).first()
+    conflicting_user = User.query.filter_by(email=email).first()
+    if conflicting_user and conflicting_user is not linked_user:
+        flash("That email address is already used by another account.", "warning")
+        return redirect(url_for("students"))
+
+    student.name = name
+    student.email = email
+    if linked_user:
+        linked_user.name = name
+        linked_user.email = email
+    student.verification_status = status
+    student.external_id = request.form.get("external_id", "").strip() or None
+    student.verified_at = date.today().isoformat() if status == "Verified" else None
+    db.session.commit()
+    flash(f"Student verification status updated to {status}.", "success")
+    return redirect(url_for("students"))
+
+
+# =====================================================
+# 14. ISSUE BOOK
+# =====================================================
+
+@app.route("/issue-book", methods=["GET", "POST"])
+@login_required
+def issue_book():
+
+    if current_user.role not in ["super_admin", "librarian"]:
+
+        flash("You are not authorized to issue books.", "danger")
+        return redirect(url_for("dashboard"))
+
+    student_list = Student.query.order_by(
+        Student.name
+    ).all()
+
+    book_list = Book.query.filter(
+        Book.available_copies > 0
+    ).order_by(Book.title).all()
+
+    if request.method == "POST":
+
+        student_id = request.form.get("student_id", type=int)
+        book_id = request.form.get("book_id", type=int)
+
+        student = db.session.get(Student, student_id) if student_id else None
+        book = db.session.get(Book, book_id) if book_id else None
+
+        if not student or not book:
+
+            flash("Please select a valid student and book.", "warning")
+            return redirect(url_for("issue_book"))
+
+        if book.available_copies <= 0:
+
+            flash("This book is currently unavailable.", "danger")
+            return redirect(url_for("issue_book"))
+
+        existing_issue = Transaction.query.filter_by(
+            student_id=student_id,
+            book_id=book_id,
+            status="Issued"
+        ).first()
+
+        if existing_issue:
+
+            flash(
+                "This student has already borrowed this book.",
+                "warning"
+            )
+
+            return redirect(url_for("issue_book"))
+
+        issue_date = date.today()
+        due_date = issue_date + timedelta(days=21)
+
+        transaction = Transaction(
+            book_id=book_id,
+            student_id=student_id,
+            issue_date=issue_date.isoformat(),
+            due_date=due_date.isoformat(),
+            return_date=None,
+            status="Issued"
+        )
+
+        book.available_copies -= 1
+
+        db.session.add(transaction)
+        db.session.commit()
+
+        flash(
+            f"Book issued successfully. Due date: {due_date.isoformat()}",
+            "success"
+        )
+
+        return redirect(url_for("issue_book"))
+
+    return render_template(
+        "issue_book.html",
+        students=student_list,
+        books=book_list
+    )
+
+
+@app.route("/renew-book/<int:transaction_id>", methods=["POST"])
+@login_required
+def renew_book(transaction_id):
+    transaction = db.session.get(Transaction, transaction_id)
+    if not transaction or transaction.status != "Issued":
+        flash("Only active loans can be renewed.", "warning")
+        return redirect(url_for("my_borrowings" if current_user.role == "student" else "transactions"))
+
+    student = _current_student()
+    if current_user.role == "student" and (not student or transaction.student_id != student.student_id):
+        flash("You can renew only your own loans.", "danger")
+        return redirect(url_for("my_borrowings"))
+    if not _role_required("student", "super_admin", "librarian"):
+        flash("You are not authorized to renew loans.", "danger")
+        return redirect(url_for("dashboard"))
+    if (transaction.renewal_count or 0) >= MAX_RENEWALS:
+        flash("This loan has reached its renewal limit.", "warning")
+        return redirect(url_for("my_borrowings" if current_user.role == "student" else "transactions"))
+
+    pending_reservation = Reservation.query.filter_by(
+        book_id=transaction.book_id,
+        status="Pending"
+    ).filter(Reservation.student_id != transaction.student_id).first()
+    if pending_reservation:
+        flash("This book has a pending reservation and cannot be renewed.", "warning")
+        return redirect(url_for("my_borrowings" if current_user.role == "student" else "transactions"))
+
+    current_due = date.fromisoformat(str(transaction.due_date))
+    transaction.due_date = (max(date.today(), current_due) + timedelta(days=LOAN_PERIOD_DAYS)).isoformat()
+    transaction.renewal_count = (transaction.renewal_count or 0) + 1
+    db.session.commit()
+    flash(f"Loan renewed until {transaction.due_date}.", "success")
+    return redirect(url_for("my_borrowings" if current_user.role == "student" else "transactions"))
+
+
+@app.route("/reserve-book/<int:book_id>", methods=["POST"])
+@login_required
+def reserve_book(book_id):
+    if current_user.role != "student":
+        flash("Only students can reserve books.", "danger")
+        return redirect(url_for("dashboard"))
+
+    student = _current_student()
+    book = db.session.get(Book, book_id)
+    if not student or not book:
+        flash("Student or book was not found.", "warning")
+        return redirect(url_for("books"))
+    if book.available_copies > 0:
+        flash("This book is currently available; reserve it only when unavailable.", "info")
+        return redirect(url_for("books"))
+    existing = Reservation.query.filter_by(
+        book_id=book_id, student_id=student.student_id, status="Pending"
+    ).first()
+    if existing:
+        flash("You already have a pending reservation for this book.", "info")
+        return redirect(url_for("books"))
+
+    db.session.add(Reservation(
+        book_id=book_id,
+        student_id=student.student_id,
+        requested_at=date.today().isoformat(),
+        status="Pending"
+    ))
+    db.session.commit()
+    flash("Book reservation added.", "success")
+    return redirect(url_for("my_borrowings"))
+
+
+@app.route("/reservations")
+@login_required
+def reservations():
+    if not _role_required("super_admin", "librarian"):
+        flash("You are not authorized to view reservations.", "danger")
+        return redirect(url_for("dashboard"))
+    reservation_list = Reservation.query.filter_by(status="Pending").order_by(
+        Reservation.requested_at
+    ).all()
+    return render_template("reservations.html", reservations=reservation_list)
+
+
+@app.route("/reservations/<int:reservation_id>/issue", methods=["POST"])
+@login_required
+def issue_reservation(reservation_id):
+    if not _role_required("super_admin", "librarian"):
+        flash("You are not authorized to issue reservations.", "danger")
+        return redirect(url_for("dashboard"))
+
+    reservation = db.session.get(Reservation, reservation_id)
+    if not reservation or reservation.status != "Pending":
+        flash("Reservation is no longer pending.", "warning")
+        return redirect(url_for("reservations"))
+    book = db.session.get(Book, reservation.book_id)
+    if not book or book.available_copies <= 0:
+        flash("The reserved book is not currently available.", "warning")
+        return redirect(url_for("reservations"))
+
+    active = Transaction.query.filter_by(
+        book_id=book.book_id, student_id=reservation.student_id, status="Issued"
+    ).first()
+    if active:
+        reservation.status = "Fulfilled"
+        db.session.commit()
+        flash("Reservation closed because the student already has this book.", "info")
+        return redirect(url_for("reservations"))
+
+    issue_date = date.today()
+    transaction = Transaction(
+        book_id=book.book_id,
+        student_id=reservation.student_id,
+        issue_date=issue_date.isoformat(),
+        due_date=(issue_date + timedelta(days=LOAN_PERIOD_DAYS)).isoformat(),
+        return_date=None,
+        status="Issued",
+        renewal_count=0
+    )
+    book.available_copies -= 1
+    reservation.status = "Fulfilled"
+    db.session.add(transaction)
+    db.session.commit()
+    flash("Reserved book issued successfully.", "success")
+    return redirect(url_for("reservations"))
+
+
+# =====================================================
+# 15. VIEW TRANSACTIONS
+# =====================================================
+
+@app.route("/transactions")
+@login_required
+def transactions():
+
+    if current_user.role not in [
+        "super_admin",
+        "librarian",
+        "finance_admin"
+    ]:
+
+        flash("You are not authorized to view transactions.", "danger")
+        return redirect(url_for("dashboard"))
+
+    transaction_list = Transaction.query.order_by(
+        Transaction.transaction_id.desc()
+    ).all()
+    _sync_overdue_fines(transaction_list)
+
+    return render_template(
+        "transactions.html",
+        transactions=transaction_list,
+        today=date.today()
+    )
+
+
+@app.route("/fines")
+@login_required
+def fines():
+    if not _role_required("super_admin", "librarian", "finance_admin"):
+        flash("You are not authorized to view fines.", "danger")
+        return redirect(url_for("dashboard"))
+
+    transaction_list = Transaction.query.all()
+    _sync_overdue_fines(transaction_list)
+    fine_list = Fine.query.join(Transaction).order_by(Fine.paid, Fine.fine_id.desc()).all()
+    return render_template("fines.html", fines=fine_list)
+
+
+@app.route("/fines/<int:fine_id>/pay", methods=["POST"])
+@login_required
+def pay_fine(fine_id):
+    if not _role_required("super_admin", "finance_admin"):
+        flash("Only finance administrators can record payments.", "danger")
+        return redirect(url_for("fines"))
+
+    fine = db.session.get(Fine, fine_id)
+    if not fine:
+        flash("Fine not found.", "warning")
+        return redirect(url_for("fines"))
+
+    fine.paid = True
+    db.session.commit()
+    flash("Fine payment recorded.", "success")
+    return redirect(url_for("fines"))
+
+
+@app.route("/reports")
+@login_required
+def reports():
+    if not _role_required("super_admin", "librarian", "finance_admin"):
+        flash("You are not authorized to view reports.", "danger")
+        return redirect(url_for("dashboard"))
+
+    transaction_list = Transaction.query.all()
+    _sync_overdue_fines(transaction_list)
+    overdue = [transaction for transaction in transaction_list
+               if transaction.status == "Issued" and _overdue_amount(transaction) > 0]
+    report = {
+        "books": Book.query.count(),
+        "students": Student.query.count(),
+        "total_copies": db.session.query(db.func.coalesce(db.func.sum(Book.total_copies), 0)).scalar(),
+        "available_copies": db.session.query(db.func.coalesce(db.func.sum(Book.available_copies), 0)).scalar(),
+        "borrowings": len(transaction_list),
+        "active_loans": sum(transaction.status == "Issued" for transaction in transaction_list),
+        "returned_loans": sum(transaction.status == "Returned" for transaction in transaction_list),
+        "overdue_loans": len(overdue),
+        "unpaid_fines": sum((fine.amount for fine in Fine.query.filter_by(paid=False)), Decimal("0.00")),
+        "paid_fines": sum((fine.amount for fine in Fine.query.filter_by(paid=True)), Decimal("0.00"))
+    }
+    return render_template("reports.html", report=report, overdue=overdue)
+
+
+def _make_backup_archive(output_path):
+    with zipfile.ZipFile(output_path, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.write(DATA_DIR / "library.db", "library.db")
+        for file_path in UPLOAD_DIR.rglob("*"):
+            if file_path.is_file():
+                archive.write(file_path, str(Path("uploads") / file_path.relative_to(UPLOAD_DIR)))
+
+
+@app.route("/backup")
+@login_required
+def download_backup():
+    if current_user.role != "super_admin":
+        flash("Only the super admin can create backups.", "danger")
+        return redirect(url_for("dashboard"))
+    backup_path = BACKUP_DIR / f"library-backup-{date.today().isoformat()}.zip"
+    _make_backup_archive(backup_path)
+    return send_file(backup_path, as_attachment=True, download_name=backup_path.name)
+
+
+@app.route("/restore", methods=["POST"])
+@login_required
+def restore_backup():
+    if app.config["DEMO_MODE"]:
+        flash("Backup restore is disabled in the public demo environment.", "warning")
+        return redirect(url_for("dashboard"))
+
+    if current_user.role != "super_admin":
+        flash("Only the super admin can restore backups.", "danger")
+        return redirect(url_for("dashboard"))
+    upload = request.files.get("backup_file")
+    if not upload or not upload.filename or not upload.filename.lower().endswith(".zip"):
+        flash("Upload a valid ZIP backup.", "warning")
+        return redirect(url_for("dashboard"))
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        archive_path = Path(temp_dir) / "backup.zip"
+        upload.save(archive_path)
+        try:
+            with zipfile.ZipFile(archive_path) as archive:
+                temp_root = Path(temp_dir).resolve()
+                for member in archive.infolist():
+                    target = (Path(temp_dir) / member.filename).resolve()
+                    try:
+                        target.relative_to(temp_root)
+                    except ValueError:
+                        raise ValueError("Unsafe backup path")
+                names = set(archive.namelist())
+                if "library.db" not in names:
+                    raise ValueError("Backup does not contain library.db")
+                archive.extractall(temp_dir)
+
+            validation_connection = sqlite3.connect(Path(temp_dir) / "library.db")
+            try:
+                integrity = validation_connection.execute("PRAGMA integrity_check").fetchone()[0]
+                if integrity != "ok":
+                    raise ValueError("Backup database failed integrity validation")
+            finally:
+                validation_connection.close()
+
+            current_backup = BACKUP_DIR / f"pre-restore-{date.today().isoformat()}.zip"
+            _make_backup_archive(current_backup)
+            db.session.remove()
+            shutil.copy2(Path(temp_dir) / "library.db", DATA_DIR / "library.db")
+            restored_uploads = Path(temp_dir) / "uploads"
+            if restored_uploads.exists():
+                shutil.copytree(restored_uploads, UPLOAD_DIR, dirs_exist_ok=True)
+            flash("Backup restored. A pre-restore backup was created first.", "success")
+        except (OSError, ValueError, zipfile.BadZipFile) as error:
+            flash(f"Backup restore failed: {error}", "danger")
+    return redirect(url_for("dashboard"))
+
+
+# =====================================================
+# 16. RETURN BOOK
+# =====================================================
+
+@app.route("/return-book/<int:transaction_id>", methods=["POST"])
+@login_required
+def return_book(transaction_id):
+
+    if current_user.role not in ["super_admin", "librarian"]:
+
+        flash("You are not authorized to return books.", "danger")
+        return redirect(url_for("dashboard"))
+
+    transaction = db.session.get(
+        Transaction,
+        transaction_id
+    )
+
+    if not transaction:
+
+        flash("Transaction not found.", "warning")
+        return redirect(url_for("transactions"))
+
+    if transaction.status != "Issued":
+
+        flash("This book has already been returned.", "warning")
+        return redirect(url_for("transactions"))
+
+    book = db.session.get(Book, transaction.book_id)
+
+    if not book:
+
+        flash("Associated book record was not found.", "danger")
+        return redirect(url_for("transactions"))
+
+    transaction.return_date = date.today().isoformat()
+    transaction.status = "Returned"
+
+    book.available_copies += 1
+
+    db.session.commit()
+
+    flash("Book returned successfully.", "success")
+
+    return redirect(url_for("transactions"))
+
+
+# =====================================================
+# 17. GOOGLE BOOKS API - SEARCH BOOKS
+# =====================================================
+
+@app.route("/google-books", methods=["GET"])
+@login_required
+def google_books():
+
+    if current_user.role not in ["super_admin", "librarian"]:
+
+        flash("You are not authorized to use this feature.", "danger")
+        return redirect(url_for("dashboard"))
+
+    search = request.args.get("search", "").strip()
+
+    results = []
+    error = None
+
+    if search:
+
+        try:
+
+            api_url = (
+                "https://www.googleapis.com/books/v1/volumes"
+                f"?q={quote(search)}&maxResults=20"
+            )
+
+            with urlopen(api_url, timeout=15) as response:
+
+                data = json.loads(
+                    response.read().decode("utf-8")
+                )
+
+            for item in data.get("items", []):
+
+                info = item.get("volumeInfo", {})
+
+                identifiers = info.get("industryIdentifiers", [])
+
+                isbn = ""
+
+                for identifier in identifiers:
+
+                    if identifier.get("type") == "ISBN_13":
+
+                        isbn = identifier.get("identifier", "")
+                        break
+
+                if not isbn:
+
+                    for identifier in identifiers:
+
+                        if identifier.get("type") == "ISBN_10":
+
+                            isbn = identifier.get("identifier", "")
+                            break
+
+                image_links = info.get("imageLinks", {})
+
+                cover_url = image_links.get("thumbnail", "")
+
+                if cover_url.startswith("http://"):
+
+                    cover_url = cover_url.replace(
+                        "http://",
+                        "https://",
+                        1
+                    )
+
+                results.append({
+
+                    "title": info.get(
+                        "title",
+                        "Unknown title"
+                    ),
+
+                    "author": ", ".join(
+                        info.get(
+                            "authors",
+                            ["Unknown author"]
+                        )
+                    ),
+
+                    "isbn": isbn,
+
+                    "publisher": info.get(
+                        "publisher",
+                        ""
+                    ),
+
+                    "publication_year": info.get(
+                        "publishedDate",
+                        ""
+                    )[:4],
+
+                    "category": ", ".join(
+                        info.get("categories", [])
+                    ),
+
+                    "description": info.get(
+                        "description",
+                        ""
+                    ),
+
+                    "cover_url": cover_url
+
+                })
+
+        except Exception:
+
+            error = (
+                "Unable to fetch books. "
+                "Check your internet connection and try again."
+            )
+
+    return render_template(
+        "google_books.html",
+        results=results,
+        search=search,
+        error=error
+    )
+
+
+# =====================================================
+# 18. GOOGLE BOOKS API - ADD TO CATALOGUE
+# =====================================================
+
+@app.route("/add-google-book", methods=["POST"])
+@login_required
+def add_google_book():
+
+    if current_user.role not in ["super_admin", "librarian"]:
+
+        flash("You are not authorized to add books.", "danger")
+        return redirect(url_for("dashboard"))
+
+    title = request.form.get("title", "").strip()
+    author = request.form.get("author", "").strip()
+    isbn = request.form.get("isbn", "").strip()
+    publisher = request.form.get("publisher", "").strip()
+    publication_year = request.form.get("publication_year", "").strip()
+    category = request.form.get("category", "").strip()
+    description = request.form.get("description", "").strip()
+    cover_url = request.form.get("cover_url", "").strip()
+
+    copies = request.form.get("copies", type=int)
+
+    if not title or not author or copies is None or copies <= 0:
+
+        flash(
+            "Please enter valid book details and copies.",
+            "warning"
+        )
+
+        return redirect(url_for("google_books"))
+
+    if isbn:
+
+        existing_book = Book.query.filter_by(
+            isbn=isbn
+        ).first()
+
+    else:
+
+        existing_book = Book.query.filter(
+            db.and_(
+                Book.title.ilike(title),
+                Book.author.ilike(author)
+            )
+        ).first()
+
+    if existing_book:
+
+        flash(
+            "This book already exists in your catalogue.",
+            "warning"
+        )
+
+        return redirect(url_for("books"))
+
+    book = Book(
+        title=title,
+        author=author,
+        isbn=isbn or None,
+        publisher=publisher or None,
+        publication_year=publication_year or None,
+        category=category or None,
+        description=description or None,
+        cover_url=cover_url or None,
+        total_copies=copies,
+        available_copies=copies
+    )
+
+    db.session.add(book)
+    db.session.commit()
+
+    flash(
+        "Book added to your catalogue successfully!",
+        "success"
+    )
+
+    return redirect(url_for("books"))
+
+
+# =====================================================
+# 19. LOGOUT
+# =====================================================
+
+@app.route("/logout")
+@login_required
+def logout():
+
+    logout_user()
+
+    flash("You have been logged out.", "success")
+
+    return redirect(url_for("login"))
+
+
+# =====================================================
+# 20. RUN APPLICATION
+# =====================================================
+
+if __name__ == "__main__":
+    app.run(
+        debug=os.getenv("FLASK_DEBUG", "0") == "1",
+        host=os.getenv("FLASK_HOST", "127.0.0.1"),
+        port=int(os.getenv("FLASK_PORT", "5000"))
+    )

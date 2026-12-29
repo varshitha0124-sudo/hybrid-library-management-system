@@ -1,0 +1,5 @@
+{% extends "base.html" %}
+{% block title %}Initial Super Admin Setup{% endblock %}
+{% block content %}
+<div class="card shadow-sm mx-auto" style="max-width: 560px"><div class="card-body"><h2>Initial Super Admin Setup</h2><p class="text-muted">This one-time setup requires the SUPER_ADMIN_SETUP_TOKEN environment variable.</p><form method="POST"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><div class="mb-3"><label class="form-label">Setup Token</label><input type="password" name="setup_token" class="form-control" required></div><div class="mb-3"><label class="form-label">Name</label><input name="name" class="form-control" required></div><div class="mb-3"><label class="form-label">Email</label><input type="email" name="email" class="form-control" required></div><div class="mb-3"><label class="form-label">Password</label><input type="password" name="password" minlength="12" class="form-control" required></div><button class="btn btn-primary">Create Super Admin</button></form></div></div>
+{% endblock %}
