@@ -40,6 +40,7 @@ from flask_login import (
 )
 from werkzeug.utils import secure_filename
 from src.extensions import csrf, db, login_manager
+from src import storage
 
 
 # =====================================================
@@ -70,9 +71,11 @@ if not configured_secret and os.getenv("LIBRARY_DEMO_MODE", "0") != "1":
     raise RuntimeError("LIBRARY_SECRET_KEY must be configured before starting the application")
 app.config["SECRET_KEY"] = configured_secret or secrets.token_urlsafe(32)
 
-app.config["SQLALCHEMY_DATABASE_URI"] = (
-    f"sqlite:///{(DATA_DIR / 'library.db').as_posix()}"
-)
+database_url = os.getenv("DATABASE_URL", "").strip()
+if database_url.startswith("postgres://"):
+    database_url = "postgresql://" + database_url[len("postgres://"):]
+app.config["SQLALCHEMY_DATABASE_URI"] = database_url or f"sqlite:///{(DATA_DIR / 'library.db').as_posix()}"
+app.config["PRODUCTION_DATABASE"] = bool(database_url)
 
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
 app.config["UPLOAD_FOLDER"] = str(UPLOAD_DIR)
@@ -81,6 +84,7 @@ app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["SESSION_COOKIE_SECURE"] = os.getenv("LIBRARY_COOKIE_SECURE", "0") == "1"
 app.config["DEMO_MODE"] = os.getenv("LIBRARY_DEMO_MODE", "0") == "1"
+app.config["EXTERNAL_STORAGE"] = storage.configured()
 
 
 # =====================================================
@@ -88,6 +92,13 @@ app.config["DEMO_MODE"] = os.getenv("LIBRARY_DEMO_MODE", "0") == "1"
 # =====================================================
 
 db.init_app(app)
+
+try:
+    from flask_migrate import Migrate
+    Migrate(app, db)
+except ImportError:
+    # Local environments can continue using the existing SQLite setup until dependencies are installed.
+    pass
 
 login_manager.init_app(app)
 login_manager.login_view = "login"
@@ -503,6 +514,9 @@ def manage_users():
 @app.route("/admin/users/create-librarian", methods=["POST"])
 @login_required
 def create_librarian():
+    if app.config["DEMO_MODE"]:
+        flash("Staff account management is disabled in the public demo.", "warning")
+        return redirect(url_for("dashboard"))
     if current_user.role != "super_admin":
         flash("Only the Super Admin can create librarian accounts.", "danger")
         return redirect(url_for("dashboard"))
@@ -528,6 +542,9 @@ def create_librarian():
 @app.route("/admin/users/<int:user_id>/toggle", methods=["POST"])
 @login_required
 def toggle_user(user_id):
+    if app.config["DEMO_MODE"]:
+        flash("Staff account management is disabled in the public demo.", "warning")
+        return redirect(url_for("dashboard"))
     if current_user.role != "super_admin":
         flash("Only the Super Admin can change account status.", "danger")
         return redirect(url_for("dashboard"))
@@ -545,6 +562,9 @@ def toggle_user(user_id):
 @app.route("/admin/users/<int:user_id>/reset-password", methods=["POST"])
 @login_required
 def reset_user_password(user_id):
+    if app.config["DEMO_MODE"]:
+        flash("Staff account management is disabled in the public demo.", "warning")
+        return redirect(url_for("dashboard"))
     if current_user.role != "super_admin":
         flash("Only the Super Admin can reset staff passwords.", "danger")
         return redirect(url_for("dashboard"))
@@ -863,6 +883,14 @@ def upload_digital_book(book_id):
         stored_path.unlink(missing_ok=True)
         flash("The uploaded file is invalid or does not match its extension.", "warning")
         return redirect(url_for("books"))
+    if app.config["EXTERNAL_STORAGE"]:
+        try:
+            storage.upload_file(stored_path, f"books/{stored_name}", DIGITAL_MIME_TYPES.get(extension, "application/octet-stream"))
+            stored_path.unlink(missing_ok=True)
+        except storage.StorageError as error:
+            stored_path.unlink(missing_ok=True)
+            flash(str(error), "danger")
+            return redirect(url_for("books"))
     book.digital_filename = stored_name
     book.digital_original_name = original_name
     db.session.commit()
@@ -883,6 +911,12 @@ def download_book(book_id):
         flash("No digital copy is available for this book.", "warning")
         return redirect(url_for("books"))
 
+    if app.config["EXTERNAL_STORAGE"]:
+        try:
+            return redirect(storage.signed_url(f"books/{book.digital_filename}"))
+        except storage.StorageError as error:
+            flash(str(error), "danger")
+            return redirect(url_for("books"))
     file_path = (DIGITAL_BOOK_DIR / book.digital_filename).resolve()
     try:
         file_path.relative_to(DIGITAL_BOOK_DIR.resolve())
@@ -929,6 +963,17 @@ def read_epub(book_id):
     if not book or not book.digital_filename or not book.digital_filename.lower().endswith(".epub"):
         flash("This book does not have a readable EPUB copy.", "warning")
         return redirect(url_for("books"))
+    if app.config["EXTERNAL_STORAGE"]:
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".epub", delete=False) as temporary:
+                temporary.write(storage.download_bytes(f"books/{book.digital_filename}"))
+                file_path = Path(temporary.name)
+            content = _extract_epub_text(file_path)
+            file_path.unlink(missing_ok=True)
+        except (storage.StorageError, OSError, KeyError, ValueError, ElementTree.ParseError, zipfile.BadZipFile):
+            flash("The EPUB could not be opened from external storage. Download it instead.", "warning")
+            return redirect(url_for("download_book", book_id=book_id))
+        return render_template("epub_reader.html", book=book, content=content)
     file_path = DIGITAL_BOOK_DIR / book.digital_filename
     try:
         content = _extract_epub_text(file_path)
@@ -1403,6 +1448,9 @@ def _make_backup_archive(output_path):
 @app.route("/backup")
 @login_required
 def download_backup():
+    if app.config["PRODUCTION_DATABASE"]:
+        flash("SQLite backups are disabled for PostgreSQL deployments.", "warning")
+        return redirect(url_for("dashboard"))
     if current_user.role != "super_admin":
         flash("Only the super admin can create backups.", "danger")
         return redirect(url_for("dashboard"))
@@ -1414,6 +1462,9 @@ def download_backup():
 @app.route("/restore", methods=["POST"])
 @login_required
 def restore_backup():
+    if app.config["PRODUCTION_DATABASE"]:
+        flash("SQLite restore is disabled for PostgreSQL deployments.", "warning")
+        return redirect(url_for("dashboard"))
     if app.config["DEMO_MODE"]:
         flash("Backup restore is disabled in the public demo environment.", "warning")
         return redirect(url_for("dashboard"))

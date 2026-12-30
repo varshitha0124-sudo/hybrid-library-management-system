@@ -220,7 +220,17 @@ def seed():
             progress.updated_at = "2026-12-29"
 
         db.session.execute(db.text("CREATE TABLE IF NOT EXISTS demo_seed_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)"))
-        db.session.execute(db.text("INSERT OR REPLACE INTO demo_seed_metadata(key, value) VALUES ('seed_version', '1')"))
+        existing_seed = db.session.execute(
+            db.text("SELECT key FROM demo_seed_metadata WHERE key = 'seed_version'")
+        ).scalar()
+        if existing_seed:
+            db.session.execute(db.text(
+                "UPDATE demo_seed_metadata SET value = '1' WHERE key = 'seed_version'"
+            ))
+        else:
+            db.session.execute(db.text(
+                "INSERT INTO demo_seed_metadata(key, value) VALUES ('seed_version', '1')"
+            ))
         db.session.commit()
         print(f"Demo environment ready: {DEMO_DATA_DIR / 'library.db'}")
         print(f"Books={Book.query.count()} Students={Student.query.count()} Transactions={Transaction.query.count()} Fines={Fine.query.count()} Reservations={Reservation.query.count()} ReadingProgress={ReadingProgress.query.count()}")

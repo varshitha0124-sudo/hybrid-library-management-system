@@ -2,25 +2,25 @@ services:
   - type: web
     name: hybrid-library-management-system
     runtime: python
-    plan: starter
+    plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: gunicorn --bind 0.0.0.0:$PORT app:app
-    disk:
-      name: library-persistent-storage
-      mountPath: /var/lib/library
-      sizeGB: 1
     envVars:
-      - key: LIBRARY_DATA_DIR
-        value: /var/lib/library/data
-      - key: LIBRARY_UPLOAD_DIR
-        value: /var/lib/library/uploads
+      - key: DATABASE_URL
+        sync: false
       - key: LIBRARY_COOKIE_SECURE
         value: "1"
       - key: LIBRARY_DEMO_MODE
-        value: "0"
+        value: "1"
       - key: LIBRARY_SECRET_KEY
         sync: false
       - key: SUPER_ADMIN_SETUP_TOKEN
         sync: false
       - key: GOOGLE_BOOKS_API_KEY
         sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: SUPABASE_STORAGE_BUCKET
+        value: library-books

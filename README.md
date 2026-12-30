@@ -112,7 +112,7 @@ The suite uses a temporary test database and does not test against `data/library
 
 Super Admins can download a ZIP containing the SQLite database and uploaded files. Restore accepts only validated ZIP archives containing `library.db`, rejects path traversal, checks SQLite integrity and creates a pre-restore backup first. Backup and restore are disabled in demo mode.
 
-## Render deployment
+## Render Free deployment
 
 This repository includes [render.yaml](./render.yaml). Do not deploy automatically from this project session. In Render:
 
@@ -120,13 +120,25 @@ This repository includes [render.yaml](./render.yaml). Do not deploy automatical
 2. Use the repository `render.yaml`, or set the following manually:
    - Build command: `pip install -r requirements.txt`
    - Start command: `gunicorn --bind 0.0.0.0:$PORT app:app`
-3. Attach a persistent disk mounted at `/var/lib/library`.
-4. Configure `LIBRARY_DATA_DIR=/var/lib/library/data`, `LIBRARY_UPLOAD_DIR=/var/lib/library/uploads`, `LIBRARY_COOKIE_SECURE=1`, and `LIBRARY_DEMO_MODE=0`.
-5. Configure private values for `LIBRARY_SECRET_KEY` and `SUPER_ADMIN_SETUP_TOKEN`.
-6. Configure the optional private `GOOGLE_BOOKS_API_KEY` if Google Books anonymous quota is unavailable.
-7. Run the one-time Super Admin setup after deployment, then remove or rotate the setup token according to your operational policy.
+3. Create a separate free Neon PostgreSQL database and set `DATABASE_URL` in Render.
+4. Create a private Supabase Storage bucket and set `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, and `SUPABASE_STORAGE_BUCKET`.
+5. Configure `LIBRARY_COOKIE_SECURE=1`, `LIBRARY_DEMO_MODE=1`, and private `LIBRARY_SECRET_KEY`.
+6. Do not configure local data/upload paths on Render; the service uses Neon and Supabase when those variables are present.
+7. Demo seeding must target only the separate demo database. Never run it against local `data/library.db`.
 
-SQLite and uploads must remain on the persistent disk. Do not use the repository checkout or an ephemeral filesystem for runtime data. A paid Render plan may be required for persistent disks.
+Local development continues to use SQLite and `uploads/` when `DATABASE_URL` and Supabase variables are absent. SQLite backup/restore remains local-only; restore is disabled for PostgreSQL deployments.
+
+### PostgreSQL schema migrations
+
+After configuring a separate Neon `DATABASE_URL`, install dependencies and run migrations explicitly:
+
+```powershell
+flask --app app db init
+flask --app app db migrate -m "initial schema"
+flask --app app db upgrade
+```
+
+Never run these commands with the original local SQLite database as the target. Review generated migration SQL before applying it to Neon.
 
 ## Public repository safety
 
@@ -136,5 +148,7 @@ SQLite and uploads must remain on the persistent disk. Do not use the repository
 - Review `git diff` and run a secret scanner before publishing.
 
 ## External services and limitations
+
+Production storage is selected automatically: SQLite plus local uploads for development, Neon PostgreSQL plus Supabase Storage when production variables are configured. The Supabase service-role key is backend-only and is never sent to frontend code. External Neon and Supabase credentials must be configured manually; this repository does not create or verify them.
 
 Google Books search uses the public volumes endpoint through the Flask backend. Set the optional `GOOGLE_BOOKS_API_KEY` environment variable for a project quota; anonymous access is attempted when it is omitted. Searches use bounded retries for temporary failures, distinguish quota/auth/service/network errors, and paginate results. No external student-verification provider is configured; verification uses the admin-managed external ID and Pending/Verified/Rejected workflow. EPUB reading is a safe text fallback rather than a full CSS-preserving EPUB reader. DOC/DOCX/ODT files use secure download fallback.
