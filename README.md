@@ -123,7 +123,8 @@ This repository includes [render.yaml](./render.yaml). Do not deploy automatical
 3. Attach a persistent disk mounted at `/var/lib/library`.
 4. Configure `LIBRARY_DATA_DIR=/var/lib/library/data`, `LIBRARY_UPLOAD_DIR=/var/lib/library/uploads`, `LIBRARY_COOKIE_SECURE=1`, and `LIBRARY_DEMO_MODE=0`.
 5. Configure private values for `LIBRARY_SECRET_KEY` and `SUPER_ADMIN_SETUP_TOKEN`.
-6. Run the one-time Super Admin setup after deployment, then remove or rotate the setup token according to your operational policy.
+6. Configure the optional private `GOOGLE_BOOKS_API_KEY` if Google Books anonymous quota is unavailable.
+7. Run the one-time Super Admin setup after deployment, then remove or rotate the setup token according to your operational policy.
 
 SQLite and uploads must remain on the persistent disk. Do not use the repository checkout or an ephemeral filesystem for runtime data. A paid Render plan may be required for persistent disks.
 
@@ -136,4 +137,4 @@ SQLite and uploads must remain on the persistent disk. Do not use the repository
 
 ## External services and limitations
 
-Google Books search uses the public volumes endpoint and does not currently require a project credential. No external student-verification provider is configured; verification uses the admin-managed external ID and Pending/Verified/Rejected workflow. EPUB reading is a safe text fallback rather than a full CSS-preserving EPUB reader. DOC/DOCX/ODT files use secure download fallback.
+Google Books search uses the public volumes endpoint through the Flask backend. Set the optional `GOOGLE_BOOKS_API_KEY` environment variable for a project quota; anonymous access is attempted when it is omitted. Searches use bounded retries for temporary failures, distinguish quota/auth/service/network errors, and paginate results. No external student-verification provider is configured; verification uses the admin-managed external ID and Pending/Verified/Rejected workflow. EPUB reading is a safe text fallback rather than a full CSS-preserving EPUB reader. DOC/DOCX/ODT files use secure download fallback.

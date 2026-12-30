@@ -22,3 +22,5 @@ services:
         sync: false
       - key: SUPER_ADMIN_SETUP_TOKEN
         sync: false
+      - key: GOOGLE_BOOKS_API_KEY
+        sync: false

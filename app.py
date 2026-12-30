@@ -1,8 +1,9 @@
 
 from pathlib import Path
 from datetime import date, timedelta
-from urllib.request import urlopen
-from urllib.parse import quote
+from urllib.request import Request, urlopen
+from urllib.parse import urlencode
+from urllib.error import HTTPError, URLError
 from decimal import Decimal
 from uuid import uuid4
 import json
@@ -13,8 +14,11 @@ import tempfile
 import zipfile
 import secrets
 import mimetypes
+import time
 from html.parser import HTMLParser
 from xml.etree import ElementTree
+from dotenv import load_dotenv
+from email_validator import EmailNotValidError, validate_email
 
 from flask import (
     Flask,
@@ -43,6 +47,7 @@ from src.extensions import csrf, db, login_manager
 # =====================================================
 
 BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
 DATA_DIR = Path(os.getenv("LIBRARY_DATA_DIR", BASE_DIR / "data"))
 UPLOAD_DIR = Path(os.getenv("LIBRARY_UPLOAD_DIR", BASE_DIR / "uploads"))
 DIGITAL_BOOK_DIR = UPLOAD_DIR / "books"
@@ -60,10 +65,10 @@ BACKUP_DIR.mkdir(parents=True, exist_ok=True)
 
 app = Flask(__name__)
 
-app.config["SECRET_KEY"] = os.getenv(
-    "LIBRARY_SECRET_KEY",
-    "development-secret-change-me"
-)
+configured_secret = os.getenv("LIBRARY_SECRET_KEY")
+if not configured_secret and os.getenv("LIBRARY_DEMO_MODE", "0") != "1":
+    raise RuntimeError("LIBRARY_SECRET_KEY must be configured before starting the application")
+app.config["SECRET_KEY"] = configured_secret or secrets.token_urlsafe(32)
 
 app.config["SQLALCHEMY_DATABASE_URI"] = (
     f"sqlite:///{(DATA_DIR / 'library.db').as_posix()}"
@@ -99,7 +104,10 @@ from src import models
 
 @login_manager.user_loader
 def load_user(user_id):
-    return db.session.get(User, int(user_id))
+    try:
+        return db.session.get(User, int(user_id))
+    except (TypeError, ValueError):
+        return None
 
 
 # =====================================================
@@ -245,6 +253,13 @@ def _role_required(*roles):
     return current_user.is_authenticated and current_user.role in roles
 
 
+def _normalise_email(value):
+    try:
+        return validate_email(value, check_deliverability=False).normalized
+    except EmailNotValidError:
+        return None
+
+
 def _audit(action, target_user_id=None, details=""):
     """Record an account-management event without storing passwords."""
     db.session.add(AuditLog(
@@ -325,7 +340,7 @@ def register():
     if request.method == "POST":
 
         name = request.form.get("name", "").strip()
-        email = request.form.get("email", "").strip().lower()
+        email = _normalise_email(request.form.get("email", "").strip())
         password = request.form.get("password", "")
 
         if not name or not email or not password:
@@ -384,7 +399,7 @@ def setup_super_admin():
     if request.method == "POST":
         supplied_token = request.form.get("setup_token", "")
         name = request.form.get("name", "").strip()
-        email = request.form.get("email", "").strip().lower()
+        email = _normalise_email(request.form.get("email", "").strip())
         password = request.form.get("password", "")
         if not secrets.compare_digest(supplied_token, setup_token):
             flash("Invalid setup token.", "danger")
@@ -414,14 +429,14 @@ def login():
 
     if request.method == "POST":
 
-        email = request.form.get("email", "").strip().lower()
+        email = _normalise_email(request.form.get("email", "").strip())
         password = request.form.get("password", "")
 
         user = User.query.filter_by(email=email).first()
 
         student = Student.query.filter_by(email=email).first()
         if user and user.is_active and user.check_password(password):
-            if user.role == "student" and student and student.verification_status != "Verified":
+            if user.role == "student" and (not student or student.verification_status != "Verified"):
                 flash("Your student account is awaiting verification.", "warning")
                 return render_template("login.html")
 
@@ -439,7 +454,7 @@ def login():
 def account():
     if request.method == "POST":
         name = request.form.get("name", "").strip()
-        email = request.form.get("email", "").strip().lower()
+        email = _normalise_email(request.form.get("email", "").strip())
         current_password = request.form.get("current_password", "")
         new_password = request.form.get("new_password", "")
         if not name or not email:
@@ -492,8 +507,8 @@ def create_librarian():
         flash("Only the Super Admin can create librarian accounts.", "danger")
         return redirect(url_for("dashboard"))
     name = request.form.get("name", "").strip()
-    email = request.form.get("email", "").strip().lower()
-    if not name or not email or "@" not in email:
+    email = _normalise_email(request.form.get("email", "").strip())
+    if not name or not email:
         flash("A valid name and email address are required.", "warning")
         return redirect(url_for("manage_users"))
     if User.query.filter_by(email=email).first():
@@ -662,15 +677,29 @@ def add_book():
         title = request.form.get("title", "").strip()
         author = request.form.get("author", "").strip()
         copies = request.form.get("copies", type=int)
+        isbn = request.form.get("isbn", "").strip() or None
 
         if not title or not author or copies is None or copies <= 0:
 
             flash("Please enter valid book details.", "warning")
             return redirect(url_for("add_book"))
 
+        duplicate = Book.query.filter_by(isbn=isbn).first() if isbn else Book.query.filter(
+            db.and_(Book.title.ilike(title), Book.author.ilike(author))
+        ).first()
+        if duplicate:
+            flash("This book already exists in your catalogue.", "warning")
+            return redirect(url_for("books"))
+
         book = Book(
             title=title,
             author=author,
+            isbn=isbn,
+            publisher=request.form.get("publisher", "").strip() or None,
+            publication_year=request.form.get("publication_year", "").strip() or None,
+            category=request.form.get("category", "").strip() or None,
+            description=request.form.get("description", "").strip() or None,
+            cover_url=request.form.get("cover_url", "").strip() or None,
             total_copies=copies,
             available_copies=copies
         )
@@ -682,7 +711,20 @@ def add_book():
 
         return redirect(url_for("books"))
 
-    return render_template("add_book.html")
+    return render_template(
+        "add_book.html",
+        book={
+            "title": request.args.get("title", "").strip(),
+            "author": request.args.get("author", "").strip(),
+            "isbn": request.args.get("isbn", "").strip(),
+            "publisher": request.args.get("publisher", "").strip(),
+            "publication_year": request.args.get("publication_year", "").strip(),
+            "category": request.args.get("category", "").strip(),
+            "description": request.args.get("description", "").strip(),
+            "cover_url": request.args.get("cover_url", "").strip(),
+            "copies": request.args.get("copies", type=int) or 1,
+        }
+    )
 
 
 # =====================================================
@@ -966,6 +1008,10 @@ def delete_book(book_id):
 
         return redirect(url_for("books"))
 
+    if Reservation.query.filter_by(book_id=book_id).first() or ReadingProgress.query.filter_by(book_id=book_id).first():
+        flash("This book has reservation or reading history and cannot be deleted.", "danger")
+        return redirect(url_for("books"))
+
     db.session.delete(book)
     db.session.commit()
 
@@ -1011,7 +1057,7 @@ def update_student_verification(student_id):
         return redirect(url_for("students"))
 
     name = request.form.get("name", "").strip()
-    email = request.form.get("email", "").strip().lower()
+    email = _normalise_email(request.form.get("email", "").strip())
     if not name or not email:
         flash("Student name and email are required.", "warning")
         return redirect(url_for("students"))
@@ -1048,9 +1094,9 @@ def issue_book():
         flash("You are not authorized to issue books.", "danger")
         return redirect(url_for("dashboard"))
 
-    student_list = Student.query.order_by(
-        Student.name
-    ).all()
+    student_list = Student.query.filter_by(
+        verification_status="Verified"
+    ).order_by(Student.name).all()
 
     book_list = Book.query.filter(
         Book.available_copies > 0
@@ -1067,6 +1113,10 @@ def issue_book():
         if not student or not book:
 
             flash("Please select a valid student and book.", "warning")
+            return redirect(url_for("issue_book"))
+
+        if student.verification_status != "Verified":
+            flash("Only verified students can borrow books.", "warning")
             return redirect(url_for("issue_book"))
 
         if book.available_copies <= 0:
@@ -1147,7 +1197,11 @@ def renew_book(transaction_id):
         flash("This book has a pending reservation and cannot be renewed.", "warning")
         return redirect(url_for("my_borrowings" if current_user.role == "student" else "transactions"))
 
-    current_due = date.fromisoformat(str(transaction.due_date))
+    try:
+        current_due = date.fromisoformat(str(transaction.due_date))
+    except (TypeError, ValueError):
+        flash("This loan has an invalid due date and cannot be renewed.", "danger")
+        return redirect(url_for("my_borrowings" if current_user.role == "student" else "transactions"))
     transaction.due_date = (max(date.today(), current_due) + timedelta(days=LOAN_PERIOD_DAYS)).isoformat()
     transaction.renewal_count = (transaction.renewal_count or 0) + 1
     db.session.commit()
@@ -1166,6 +1220,9 @@ def reserve_book(book_id):
     book = db.session.get(Book, book_id)
     if not student or not book:
         flash("Student or book was not found.", "warning")
+        return redirect(url_for("books"))
+    if student.verification_status != "Verified":
+        flash("Only verified students can reserve books.", "warning")
         return redirect(url_for("books"))
     if book.available_copies > 0:
         flash("This book is currently available; reserve it only when unavailable.", "info")
@@ -1214,6 +1271,12 @@ def issue_reservation(reservation_id):
     book = db.session.get(Book, reservation.book_id)
     if not book or book.available_copies <= 0:
         flash("The reserved book is not currently available.", "warning")
+        return redirect(url_for("reservations"))
+    student = db.session.get(Student, reservation.student_id)
+    if not student or student.verification_status != "Verified":
+        reservation.status = "Cancelled"
+        db.session.commit()
+        flash("The reservation was closed because the student is not verified.", "warning")
         return redirect(url_for("reservations"))
 
     active = Transaction.query.filter_by(
@@ -1452,9 +1515,193 @@ def return_book(transaction_id):
 # 17. GOOGLE BOOKS API - SEARCH BOOKS
 # =====================================================
 
+GOOGLE_BOOKS_ENDPOINT = "https://www.googleapis.com/books/v1/volumes"
+GOOGLE_BOOKS_PAGE_SIZE = 10
+GOOGLE_BOOKS_MAX_RETRIES = 2
+GOOGLE_BOOKS_CACHE_TTL = 60
+_GOOGLE_BOOKS_CACHE = {}
+
+
+class GoogleBooksAPIError(RuntimeError):
+    def __init__(self, kind, message, retryable=False):
+        super().__init__(message)
+        self.kind = kind
+        self.message = message
+        self.retryable = retryable
+
+
+def _google_books_error_from_http(error):
+    status = getattr(error, "code", None)
+    if status in {401, 403}:
+        return GoogleBooksAPIError("auth", "Google Books rejected the API key or the project has no remaining quota.")
+    if status == 429:
+        return GoogleBooksAPIError("quota", "Google Books is rate-limiting requests right now. Please wait a moment and retry.", True)
+    if status in {500, 502, 503, 504}:
+        return GoogleBooksAPIError("service", "Google Books is temporarily unavailable. Please retry in a moment.", True)
+    return GoogleBooksAPIError("http", f"Google Books returned HTTP {status or 'an unexpected error'}.")
+
+
+def _normalise_google_book(item):
+    info = item.get("volumeInfo") or {}
+    identifiers = info.get("industryIdentifiers") or []
+    isbn = next((entry.get("identifier", "") for entry in identifiers if entry.get("type") == "ISBN_13"), "")
+    isbn = isbn or next((entry.get("identifier", "") for entry in identifiers if entry.get("type") == "ISBN_10"), "")
+    image_links = info.get("imageLinks") or {}
+    cover_url = image_links.get("thumbnail") or image_links.get("smallThumbnail") or ""
+    if cover_url.startswith("http://"):
+        cover_url = cover_url.replace("http://", "https://", 1)
+    published = str(info.get("publishedDate") or "")
+    return {
+        "title": str(info.get("title") or "Untitled book"),
+        "author": ", ".join(info.get("authors") or ["Unknown author"]),
+        "isbn": isbn,
+        "publisher": str(info.get("publisher") or ""),
+        "publication_year": published[:4],
+        "category": ", ".join(info.get("categories") or []),
+        "description": str(info.get("description") or ""),
+        "cover_url": cover_url,
+        "provider": "Google Books",
+    }
+
+
+def _fetch_google_books(search, page=1):
+    params = {"q": search, "maxResults": GOOGLE_BOOKS_PAGE_SIZE, "startIndex": max(page - 1, 0) * GOOGLE_BOOKS_PAGE_SIZE}
+    api_key = os.getenv("GOOGLE_BOOKS_API_KEY", "").strip()
+    cache_key = (search.casefold(), page, bool(api_key))
+    cached = _GOOGLE_BOOKS_CACHE.get(cache_key)
+    if cached and time.monotonic() - cached["created"] < GOOGLE_BOOKS_CACHE_TTL:
+        return cached["data"]
+    if api_key:
+        params["key"] = api_key
+    request_object = Request(
+        f"{GOOGLE_BOOKS_ENDPOINT}?{urlencode(params)}",
+        headers={"Accept": "application/json", "User-Agent": "HybridLibrary/1.0 (Google Books integration)"},
+    )
+    for attempt in range(GOOGLE_BOOKS_MAX_RETRIES + 1):
+        try:
+            with urlopen(request_object, timeout=10) as response:
+                status = getattr(response, "status", response.getcode())
+                if status < 200 or status >= 300:
+                    raise GoogleBooksAPIError("http", f"Google Books returned HTTP {status}.")
+                data = json.loads(response.read().decode("utf-8"))
+            if not isinstance(data, dict):
+                raise GoogleBooksAPIError("response", "Google Books returned an invalid response.")
+            _GOOGLE_BOOKS_CACHE[cache_key] = {"created": time.monotonic(), "data": data}
+            return data
+        except HTTPError as error:
+            api_error = _google_books_error_from_http(error)
+            if not api_error.retryable or attempt >= GOOGLE_BOOKS_MAX_RETRIES:
+                raise api_error from error
+            retry_after = error.headers.get("Retry-After") if error.headers else None
+            try:
+                delay = min(float(retry_after), 4) if retry_after else 2 ** attempt
+            except (TypeError, ValueError):
+                delay = 2 ** attempt
+            time.sleep(delay)
+        except (TimeoutError, URLError) as error:
+            if attempt >= GOOGLE_BOOKS_MAX_RETRIES:
+                raise GoogleBooksAPIError("network", "Google Books could not be reached. Check the server network and retry.", True) from error
+            time.sleep(2 ** attempt)
+        except json.JSONDecodeError as error:
+            raise GoogleBooksAPIError("response", "Google Books returned malformed JSON. Please retry.") from error
+
+
+def _normalise_open_library_book(item):
+    isbn_values = item.get("isbn") or []
+    cover_id = item.get("cover_i")
+    return {
+        "title": str(item.get("title") or "Untitled book"),
+        "author": ", ".join(item.get("author_name") or ["Unknown author"]),
+        "isbn": str(isbn_values[0]) if isbn_values else "",
+        "publisher": str((item.get("publisher") or [""])[0]),
+        "publication_year": str(item.get("first_publish_year") or ""),
+        "category": ", ".join((item.get("subject") or [])[:3]),
+        "description": "",
+        "cover_url": f"https://covers.openlibrary.org/b/id/{cover_id}-L.jpg" if cover_id else "",
+        "provider": "Open Library",
+    }
+
+
+def _fetch_open_library(search, page=1):
+    cache_key = ("open-library", search.casefold(), page)
+    cached = _GOOGLE_BOOKS_CACHE.get(cache_key)
+    if cached and time.monotonic() - cached["created"] < GOOGLE_BOOKS_CACHE_TTL:
+        return cached["data"]
+    params = {"q": search, "limit": GOOGLE_BOOKS_PAGE_SIZE, "offset": max(page - 1, 0) * GOOGLE_BOOKS_PAGE_SIZE}
+    request_object = Request(
+        f"https://openlibrary.org/search.json?{urlencode(params)}",
+        headers={"Accept": "application/json", "User-Agent": "HybridLibrary/1.0 (metadata fallback)"},
+    )
+    try:
+        with urlopen(request_object, timeout=10) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        if not isinstance(data, dict):
+            raise GoogleBooksAPIError("fallback", "Open Library returned an invalid response.")
+        _GOOGLE_BOOKS_CACHE[cache_key] = {"created": time.monotonic(), "data": data}
+        return data
+    except HTTPError as error:
+        raise GoogleBooksAPIError("fallback", f"Open Library returned HTTP {getattr(error, 'code', 'an error')}.") from error
+    except (TimeoutError, URLError, json.JSONDecodeError) as error:
+        raise GoogleBooksAPIError("fallback", "Open Library could not be reached.") from error
+
 @app.route("/google-books", methods=["GET"])
 @login_required
 def google_books():
+
+    if current_user.role not in ["super_admin", "librarian"]:
+        flash("You are not authorized to use this feature.", "danger")
+        return redirect(url_for("dashboard"))
+
+    search = request.args.get("search", "").strip()
+    page = max(request.args.get("page", 1, type=int) or 1, 1)
+    results, error, error_kind, total_items = [], None, None, 0
+    provider_notice = None
+    if search:
+        open_library_error = None
+        try:
+            open_library_data = _fetch_open_library(search, page)
+            open_library_items = [
+                _normalise_open_library_book(item)
+                for item in open_library_data.get("docs", [])
+                if isinstance(item, dict) and item.get("title")
+            ]
+            if open_library_items:
+                results = open_library_items
+                total_items = int(open_library_data.get("numFound") or 0)
+            else:
+                open_library_error = GoogleBooksAPIError(
+                    "fallback", "Open Library returned no useful results."
+                )
+        except GoogleBooksAPIError as api_error:
+            open_library_error = api_error
+
+        if not results:
+            try:
+                google_data = _fetch_google_books(search, page)
+                google_items = [
+                    _normalise_google_book(item)
+                    for item in google_data.get("items", [])
+                    if isinstance(item, dict)
+                ]
+                results = google_items
+                total_items = int(google_data.get("totalItems") or 0)
+                if results and open_library_error:
+                    provider_notice = (
+                        f"{open_library_error.message} Results below are from Google Books."
+                    )
+            except GoogleBooksAPIError as google_error:
+                error = google_error.message
+                error_kind = google_error.kind
+                if open_library_error:
+                    error = f"{open_library_error.message} {google_error.message}"
+    return render_template(
+        "google_books.html", results=results, search=search, error=error,
+        error_kind=error_kind, page=page, total_items=total_items,
+        has_more=page * GOOGLE_BOOKS_PAGE_SIZE < total_items,
+        provider_notice=provider_notice,
+    )
+
+    """Legacy inline Google Books implementation retained below for history only.
 
     if current_user.role not in ["super_admin", "librarian"]:
 
@@ -1572,6 +1819,7 @@ def google_books():
 
 
 # =====================================================
+    """
 # 18. GOOGLE BOOKS API - ADD TO CATALOGUE
 # =====================================================
 
@@ -1583,6 +1831,19 @@ def add_google_book():
 
         flash("You are not authorized to add books.", "danger")
         return redirect(url_for("dashboard"))
+
+    return redirect(url_for(
+        "add_book",
+        title=request.form.get("title", "").strip(),
+        author=request.form.get("author", "").strip(),
+        isbn=request.form.get("isbn", "").strip(),
+        publisher=request.form.get("publisher", "").strip(),
+        publication_year=request.form.get("publication_year", "").strip(),
+        category=request.form.get("category", "").strip(),
+        description=request.form.get("description", "").strip(),
+        cover_url=request.form.get("cover_url", "").strip(),
+        copies=request.form.get("copies", type=int) or 1,
+    ))
 
     title = request.form.get("title", "").strip()
     author = request.form.get("author", "").strip()
