@@ -130,15 +130,94 @@ Local development continues to use SQLite and `uploads/` when `DATABASE_URL` and
 
 ### PostgreSQL schema migrations
 
-After configuring a separate Neon `DATABASE_URL`, install dependencies and run migrations explicitly:
+The committed [migrations/](./migrations/) directory is the reviewed Alembic
+baseline for the current SQLAlchemy models. Gunicorn startup never creates or
+changes a PostgreSQL schema. Run migration commands as a separate, controlled
+deployment step and review every generated revision before applying it.
+
+For a **new, empty** Neon database:
 
 ```powershell
-flask --app app db init
-flask --app app db migrate -m "initial schema"
+flask --app app db upgrade
+flask --app app db current
+```
+
+For an **existing** database, first inspect its tables and columns and compare
+them with [migrations/versions/0001_initial_schema.py](./migrations/versions/0001_initial_schema.py).
+If and only if the existing schema already matches that baseline, register the
+baseline without executing its create-table operations, then upgrade future
+revisions:
+
+```powershell
+flask --app app db stamp 0001_initial_schema
 flask --app app db upgrade
 ```
 
-Never run these commands with the original local SQLite database as the target. Review generated migration SQL before applying it to Neon.
+Do not stamp an older or partially migrated database. Create a reviewed,
+targeted revision for any schema difference first. Never run these commands
+against the original local SQLite database without an explicit backup and
+approval. A brand-new local SQLite database is initialized automatically for
+normal local development; existing local database files are not changed during
+application startup.
+
+When models change, generate and review a revision in a controlled environment:
+
+```powershell
+flask --app app db migrate -m "describe the schema change"
+flask --app app db check
+flask --app app db upgrade
+```
+
+The `migrate` output is a draft. Review its operations and test it against a
+new temporary database before applying it to any shared environment.
+
+### Preflight for migration 0002
+
+Before upgrading an existing database, inspect duplicate active loans and
+pending reservations with read-only queries:
+
+```sql
+SELECT student_id, book_id, COUNT(*) AS active_count
+FROM transactions
+WHERE status = 'Issued'
+GROUP BY student_id, book_id
+HAVING COUNT(*) > 1;
+
+SELECT student_id, book_id, COUNT(*) AS pending_count
+FROM reservations
+WHERE status = 'Pending'
+GROUP BY student_id, book_id
+HAVING COUNT(*) > 1;
+```
+
+These queries work in SQLite and PostgreSQL. Review every returned group and
+its inventory/loan history. Resolve duplicates through an audited, reviewed
+data-fix plan that retains the correct loan or reservation and reconciles
+`available_copies`; do not delete rows or run generic cleanup SQL. Re-run both
+queries and confirm they return no rows before applying migration 0002.
+
+### Role permissions
+
+| Role | Permissions |
+| --- | --- |
+| Super Admin (`super_admin`) | Full user/staff administration, library operations, finance and backup/restore. |
+| Admin (`admin`) | Staff and library administration, books, student verification, circulation, reservations, reports and fine viewing. Cannot create/disable Admin or Super Admin accounts or record fine payments. |
+| Librarian (`librarian`) | Books, student verification, circulation, reservations and fine viewing. |
+| Student (`student`) | Own account, catalogue, own loans/reservations and digital reading. |
+| Finance (`finance_admin`, retained) | Reports and fine viewing/payment; no library or staff administration. |
+
+Role values are stored as strings, so adding `admin` does not require rewriting
+existing role data. Existing `finance_admin` assignments remain unchanged.
+
+### Remaining operational notes
+
+Login throttling is in process memory. It protects a single process and is
+reset when the process restarts; a multi-worker deployment should use a shared
+rate-limit store before relying on it as the only brute-force control. Staff
+password setup/reset requires the Super Admin to enter a password and deliver
+it through an approved out-of-band channel. No email delivery service is
+configured. No automated browser runner is part of the project dependencies;
+use the manual viewport checklist in the QA report for 375px, 768px and 1366px.
 
 ## Public repository safety
 

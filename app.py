@@ -9,6 +9,9 @@ from uuid import uuid4
 import json
 import os
 import sqlite3
+import stat
+import hashlib
+import threading
 import shutil
 import tempfile
 import zipfile
@@ -19,6 +22,9 @@ from html.parser import HTMLParser
 from xml.etree import ElementTree
 from dotenv import load_dotenv
 from email_validator import EmailNotValidError, validate_email
+from flask_migrate import Migrate
+from sqlalchemy import update
+from sqlalchemy.exc import IntegrityError
 
 from flask import (
     Flask,
@@ -93,7 +99,21 @@ def _normalise_database_url(value):
 
 database_url = _normalise_database_url(os.getenv("DATABASE_URL", ""))
 app.config["SQLALCHEMY_DATABASE_URI"] = database_url or f"sqlite:///{(DATA_DIR / 'library.db').as_posix()}"
-app.config["PRODUCTION_DATABASE"] = bool(database_url)
+app.config["PRODUCTION_DATABASE"] = database_url.startswith("postgresql")
+
+
+def _validate_production_storage(database_url):
+    if not database_url.startswith("postgresql"):
+        return
+    storage_error = storage.configuration_error()
+    if storage_error:
+        raise RuntimeError(
+            "Production PostgreSQL requires valid Supabase Storage configuration: "
+            + storage_error
+        )
+
+
+_validate_production_storage(database_url)
 
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
 app.config["UPLOAD_FOLDER"] = str(UPLOAD_DIR)
@@ -110,13 +130,7 @@ app.config["EXTERNAL_STORAGE"] = storage.configured()
 # =====================================================
 
 db.init_app(app)
-
-try:
-    from flask_migrate import Migrate
-    Migrate(app, db)
-except ImportError:
-    # Local environments can continue using the existing SQLite setup until dependencies are installed.
-    pass
+migrate = Migrate(app, db, directory=str(BASE_DIR / "migrations"))
 
 login_manager.init_app(app)
 login_manager.login_view = "login"
@@ -134,123 +148,39 @@ from src import models
 @login_manager.user_loader
 def load_user(user_id):
     try:
-        return db.session.get(User, int(user_id))
+        user = db.session.get(User, int(user_id))
+        return user if user and user.is_active else None
     except (TypeError, ValueError):
         return None
-
-
-def _backfill_missing_due_dates():
-    """Backfill legacy loan due dates without database-specific SQL.
-
-    The old implementation used SQLite's date modifier function.  That
-    statement is executed while Gunicorn imports this module,
-    so it prevents PostgreSQL deployments from starting.  Keeping the
-    conversion in Python also preserves the existing string date format on
-    both SQLite and PostgreSQL.
-    """
-    changed = False
-    for transaction in Transaction.query.filter(Transaction.due_date.is_(None)).all():
-        try:
-            issue_date = date.fromisoformat(str(transaction.issue_date))
-        except (TypeError, ValueError):
-            continue
-        transaction.due_date = (issue_date + timedelta(days=21)).isoformat()
-        changed = True
-    if changed:
-        db.session.commit()
 
 
 # =====================================================
 # 4. DATABASE TABLES AND MIGRATIONS
 # =====================================================
 
-with app.app_context():
+def _initialise_new_local_database():
+    """Create only a brand-new local SQLite database.
 
-    db.create_all()
-
-    inspector = db.inspect(db.engine)
-
-    # Add missing columns to books table
-    book_columns = [
-        column["name"]
-        for column in inspector.get_columns("books")
-    ]
-
-    new_book_columns = {
-        "isbn": "VARCHAR(30)",
-        "publisher": "VARCHAR(200)",
-        "publication_year": "VARCHAR(10)",
-        "category": "VARCHAR(100)",
-        "description": "TEXT",
-        "cover_url": "VARCHAR(500)",
-        "digital_filename": "VARCHAR(255)",
-        "digital_original_name": "VARCHAR(255)"
-    }
-
-    with db.engine.begin() as connection:
-
-        for column_name, column_type in new_book_columns.items():
-
-            if column_name not in book_columns:
-
-                connection.execute(
-                    db.text(
-                        f"ALTER TABLE books ADD COLUMN {column_name} {column_type}"
-                    )
-                )
-
-    student_columns = [column["name"] for column in inspector.get_columns("students")]
-    new_student_columns = {
-        "verification_status": "VARCHAR(20) DEFAULT 'Pending'",
-        "external_id": "VARCHAR(100)",
-        "verified_at": "VARCHAR(25)"
-    }
-    with db.engine.begin() as connection:
-        for column_name, column_type in new_student_columns.items():
-            if column_name not in student_columns:
-                connection.execute(db.text(
-                    f"ALTER TABLE students ADD COLUMN {column_name} {column_type}"
-                ))
-        connection.execute(db.text(
-            "UPDATE students SET verification_status = 'Pending' "
-            "WHERE verification_status IS NULL"
-        ))
-        connection.execute(db.text(
-            "UPDATE students SET verification_status = 'Verified' "
-            "WHERE email IN (SELECT email FROM users)"
-        ))
+    Existing databases are never changed during application import. Production
+    PostgreSQL schemas must be changed through an explicit Flask-Migrate
+    command, and the skip flag lets that command target a fresh SQLite file
+    without this compatibility initializer running first.
+    """
+    if app.config["PRODUCTION_DATABASE"] or os.getenv("LIBRARY_SKIP_LOCAL_SCHEMA_INIT") == "1":
+        return False
+    with app.app_context():
+        if db.engine.url.get_backend_name() != "sqlite":
+            return False
+        database_path = Path(db.engine.url.database or "")
+        if not database_path.is_absolute():
+            database_path = BASE_DIR / database_path
+        if database_path.exists():
+            return False
+        db.create_all()
+        return True
 
 
-    # Add due_date to transactions if missing
-    transaction_columns = [
-        column["name"]
-        for column in inspector.get_columns("transactions")
-    ]
-
-    with db.engine.begin() as connection:
-
-        if "due_date" not in transaction_columns:
-
-            connection.execute(
-                db.text(
-                    "ALTER TABLE transactions ADD COLUMN due_date VARCHAR"
-                )
-            )
-
-        # The legacy SQLite date modifier is not valid PostgreSQL.  The
-        # portable ORM backfill runs after all legacy columns exist and leaves
-        # malformed legacy dates unchanged.
-
-    if "renewal_count" not in transaction_columns:
-        with db.engine.begin() as connection:
-            connection.execute(db.text(
-                "ALTER TABLE transactions ADD COLUMN renewal_count INTEGER DEFAULT 0"
-            ))
-            connection.execute(db.text(
-                "UPDATE transactions SET renewal_count = 0 WHERE renewal_count IS NULL"
-            ))
-
-    _backfill_missing_due_dates()
+_initialise_new_local_database()
 
 
 def _overdue_amount(transaction):
@@ -297,6 +227,10 @@ def _sync_overdue_fines(transactions):
 
 def _role_required(*roles):
     return current_user.is_authenticated and current_user.role in roles
+
+
+SYSTEM_ADMIN_ROLES = ("super_admin", "admin")
+LIBRARY_STAFF_ROLES = ("super_admin", "admin", "librarian")
 
 
 def _normalise_email(value):
@@ -478,10 +412,16 @@ def login():
         email = _normalise_email(request.form.get("email", "").strip())
         password = request.form.get("password", "")
 
+        throttled = _login_is_throttled(email)
+        if throttled:
+            flash("Too many failed sign-in attempts. Please wait 15 minutes and try again.", "danger")
+            return render_template("login.html"), 429
+
         user = User.query.filter_by(email=email).first()
 
         student = Student.query.filter_by(email=email).first()
         if user and user.is_active and user.check_password(password):
+            _login_clear_failures(email)
             if user.role == "student" and (not student or student.verification_status != "Verified"):
                 flash("Your student account is awaiting verification.", "warning")
                 return render_template("login.html")
@@ -491,6 +431,7 @@ def login():
             return redirect(url_for("dashboard"))
 
         flash("Invalid email or password.", "danger")
+        _login_record_failure(email)
 
     return render_template("login.html")
 
@@ -532,15 +473,52 @@ def account():
 # 8. USER MANAGEMENT
 # =====================================================
 
-def _temporary_password():
-    return secrets.token_urlsafe(12)
+LOGIN_FAILURE_LIMIT = 5
+LOGIN_FAILURE_WINDOW_SECONDS = 900
+_LOGIN_FAILURES = {}
+_LOGIN_FAILURES_LOCK = threading.Lock()
+
+
+def _login_keys(email):
+    address = request.remote_addr or "unknown"
+    return tuple(hashlib.sha256(value.encode()).hexdigest() for value in (f"ip:{address}", f"email:{email or ''}"))
+
+
+def _login_is_throttled(email):
+    now = time.monotonic()
+    keys = _login_keys(email)
+    with _LOGIN_FAILURES_LOCK:
+        for key in keys:
+            attempts = [stamp for stamp in _LOGIN_FAILURES.get(key, []) if now - stamp < LOGIN_FAILURE_WINDOW_SECONDS]
+            if attempts:
+                _LOGIN_FAILURES[key] = attempts
+            else:
+                _LOGIN_FAILURES.pop(key, None)
+            if len(attempts) >= LOGIN_FAILURE_LIMIT:
+                return True
+    return False
+
+
+def _login_record_failure(email):
+    now = time.monotonic()
+    with _LOGIN_FAILURES_LOCK:
+        for key in _login_keys(email):
+            attempts = [stamp for stamp in _LOGIN_FAILURES.get(key, []) if now - stamp < LOGIN_FAILURE_WINDOW_SECONDS]
+            attempts.append(now)
+            _LOGIN_FAILURES[key] = attempts
+
+
+def _login_clear_failures(email):
+    with _LOGIN_FAILURES_LOCK:
+        for key in _login_keys(email):
+            _LOGIN_FAILURES.pop(key, None)
 
 
 @app.route("/admin/users")
 @login_required
 def manage_users():
-    if current_user.role != "super_admin":
-        flash("Only the Super Admin can manage staff accounts.", "danger")
+    if not _role_required(*SYSTEM_ADMIN_ROLES):
+        flash("Only system administrators can manage staff accounts.", "danger")
         return redirect(url_for("dashboard"))
     users = User.query.order_by(User.role, User.name).all()
     return render_template("admin_users.html", users=users)
@@ -552,25 +530,50 @@ def create_librarian():
     if app.config["DEMO_MODE"]:
         flash("Staff account management is disabled in the public demo.", "warning")
         return redirect(url_for("dashboard"))
-    if current_user.role != "super_admin":
-        flash("Only the Super Admin can create librarian accounts.", "danger")
+    if not _role_required(*SYSTEM_ADMIN_ROLES):
+        flash("Only system administrators can create librarian accounts.", "danger")
         return redirect(url_for("dashboard"))
     name = request.form.get("name", "").strip()
     email = _normalise_email(request.form.get("email", "").strip())
-    if not name or not email:
-        flash("A valid name and email address are required.", "warning")
+    initial_password = request.form.get("initial_password", "")
+    if not name or not email or len(initial_password) < 12:
+        flash("A valid name, email and password of at least 12 characters are required.", "warning")
         return redirect(url_for("manage_users"))
     if User.query.filter_by(email=email).first():
         flash("That email address is already registered.", "danger")
         return redirect(url_for("manage_users"))
-    temporary_password = _temporary_password()
     user = User(name=name, email=email, role="librarian", is_active=True)
-    user.set_password(temporary_password)
+    user.set_password(initial_password)
     db.session.add(user)
     db.session.flush()
     _audit("librarian_created", user.user_id, f"Created librarian account for {email}")
     db.session.commit()
-    flash(f"Librarian created. Temporary password: {temporary_password}", "success")
+    flash("Librarian created. Share the password through your approved secure channel.", "success")
+    return redirect(url_for("manage_users"))
+
+
+@app.route("/admin/users/create-admin", methods=["POST"])
+@login_required
+def create_admin():
+    if app.config["DEMO_MODE"] or current_user.role != "super_admin":
+        flash("Only the Super Admin can create Admin accounts.", "danger")
+        return redirect(url_for("dashboard"))
+    name = request.form.get("name", "").strip()
+    email = _normalise_email(request.form.get("email", "").strip())
+    initial_password = request.form.get("initial_password", "")
+    if not name or not email or len(initial_password) < 12:
+        flash("A valid name, email and password of at least 12 characters are required.", "warning")
+        return redirect(url_for("manage_users"))
+    if User.query.filter_by(email=email).first():
+        flash("That email address is already registered.", "danger")
+        return redirect(url_for("manage_users"))
+    user = User(name=name, email=email, role="admin", is_active=True)
+    user.set_password(initial_password)
+    db.session.add(user)
+    db.session.flush()
+    _audit("admin_created", user.user_id, f"Created Admin account for {email}")
+    db.session.commit()
+    flash("Admin created. Share the password through your approved secure channel.", "success")
     return redirect(url_for("manage_users"))
 
 
@@ -580,15 +583,16 @@ def toggle_user(user_id):
     if app.config["DEMO_MODE"]:
         flash("Staff account management is disabled in the public demo.", "warning")
         return redirect(url_for("dashboard"))
-    if current_user.role != "super_admin":
-        flash("Only the Super Admin can change account status.", "danger")
+    if not _role_required(*SYSTEM_ADMIN_ROLES):
+        flash("Only system administrators can change account status.", "danger")
         return redirect(url_for("dashboard"))
     user = db.session.get(User, user_id)
-    if not user or user.role != "librarian":
-        flash("Only librarian accounts can be activated or deactivated here.", "warning")
+    manageable = user and (user.role == "librarian" or (current_user.role == "super_admin" and user.role == "admin"))
+    if not manageable or user.user_id == current_user.user_id:
+        flash("That account cannot be changed here.", "warning")
         return redirect(url_for("manage_users"))
     user.is_active = not user.is_active
-    _audit("librarian_activated" if user.is_active else "librarian_deactivated", user.user_id)
+    _audit(f"{user.role}_activated" if user.is_active else f"{user.role}_deactivated", user.user_id)
     db.session.commit()
     flash(f"Librarian account {'activated' if user.is_active else 'deactivated'}.", "success")
     return redirect(url_for("manage_users"))
@@ -600,18 +604,22 @@ def reset_user_password(user_id):
     if app.config["DEMO_MODE"]:
         flash("Staff account management is disabled in the public demo.", "warning")
         return redirect(url_for("dashboard"))
-    if current_user.role != "super_admin":
-        flash("Only the Super Admin can reset staff passwords.", "danger")
+    if not _role_required(*SYSTEM_ADMIN_ROLES):
+        flash("Only system administrators can reset staff passwords.", "danger")
         return redirect(url_for("dashboard"))
     user = db.session.get(User, user_id)
-    if not user or user.role != "librarian":
-        flash("Only librarian passwords can be reset here.", "warning")
+    manageable = user and (user.role == "librarian" or (current_user.role == "super_admin" and user.role == "admin"))
+    if not manageable or user.user_id == current_user.user_id:
+        flash("That password cannot be reset here.", "warning")
         return redirect(url_for("manage_users"))
-    temporary_password = _temporary_password()
-    user.set_password(temporary_password)
-    _audit("librarian_password_reset", user.user_id)
+    new_password = request.form.get("new_password", "")
+    if len(new_password) < 12:
+        flash("Enter a new password of at least 12 characters.", "warning")
+        return redirect(url_for("manage_users"))
+    user.set_password(new_password)
+    _audit(f"{user.role}_password_reset", user.user_id)
     db.session.commit()
-    flash(f"Temporary password for {user.email}: {temporary_password}", "success")
+    flash("Password reset. Share the new password through your approved secure channel.", "success")
     return redirect(url_for("manage_users"))
 
 
@@ -722,7 +730,7 @@ def books():
 @login_required
 def add_book():
 
-    if current_user.role not in ["super_admin", "librarian"]:
+    if not _role_required(*LIBRARY_STAFF_ROLES):
 
         flash("You are not authorized to add books.", "danger")
         return redirect(url_for("dashboard"))
@@ -790,7 +798,7 @@ def add_book():
 @login_required
 def edit_book(book_id):
 
-    if current_user.role not in ["super_admin", "librarian"]:
+    if not _role_required(*LIBRARY_STAFF_ROLES):
 
         flash("You are not authorized to edit books.", "danger")
         return redirect(url_for("dashboard"))
@@ -878,6 +886,14 @@ def _validate_digital_file(path, extension):
         header = stream.read(8)
     if extension == "pdf":
         return header.startswith(b"%PDF-")
+    if extension == "doc":
+        return header.startswith(bytes.fromhex("D0CF11E0A1B11AE1"))
+    if extension == "txt":
+        try:
+            path.read_text(encoding="utf-8-sig")
+            return True
+        except UnicodeDecodeError:
+            return False
     if extension in {"epub", "docx", "odt"}:
         if not header.startswith(b"PK"):
             return False
@@ -885,8 +901,12 @@ def _validate_digital_file(path, extension):
             with zipfile.ZipFile(path) as archive:
                 if archive.testzip() is not None:
                     return False
-                if extension == "epub" and "META-INF/container.xml" not in archive.namelist():
-                    return False
+                names = set(archive.namelist())
+                if extension == "epub":
+                    return "META-INF/container.xml" in names and "mimetype" in names and archive.read("mimetype").startswith(b"application/epub+zip")
+                if extension == "docx":
+                    return "[Content_Types].xml" in names and "word/document.xml" in names
+                return "mimetype" in names and archive.read("mimetype").startswith(b"application/vnd.oasis.opendocument.text")
         except (OSError, zipfile.BadZipFile):
             return False
     return True
@@ -895,7 +915,7 @@ def _validate_digital_file(path, extension):
 @app.route("/upload-digital-book/<int:book_id>", methods=["POST"])
 @login_required
 def upload_digital_book(book_id):
-    if not _role_required("super_admin", "librarian"):
+    if not _role_required(*LIBRARY_STAFF_ROLES):
         flash("You are not authorized to upload digital books.", "danger")
         return redirect(url_for("dashboard"))
 
@@ -1063,7 +1083,7 @@ def delete_book(book_id):
         flash("Book deletion is disabled in the public demo environment.", "warning")
         return redirect(url_for("books"))
 
-    if current_user.role not in ["super_admin", "librarian"]:
+    if not _role_required(*LIBRARY_STAFF_ROLES):
 
         flash("You are not authorized to delete books.", "danger")
         return redirect(url_for("dashboard"))
@@ -1108,7 +1128,7 @@ def delete_book(book_id):
 @login_required
 def students():
 
-    if current_user.role not in ["super_admin", "librarian"]:
+    if not _role_required(*LIBRARY_STAFF_ROLES):
 
         flash("You are not authorized to view students.", "danger")
         return redirect(url_for("dashboard"))
@@ -1126,7 +1146,7 @@ def students():
 @app.route("/students/<int:student_id>/verification", methods=["POST"])
 @login_required
 def update_student_verification(student_id):
-    if not _role_required("super_admin", "librarian"):
+    if not _role_required(*LIBRARY_STAFF_ROLES):
         flash("You are not authorized to verify students.", "danger")
         return redirect(url_for("dashboard"))
 
@@ -1169,7 +1189,7 @@ def update_student_verification(student_id):
 @login_required
 def issue_book():
 
-    if current_user.role not in ["super_admin", "librarian"]:
+    if not _role_required(*LIBRARY_STAFF_ROLES):
 
         flash("You are not authorized to issue books.", "danger")
         return redirect(url_for("dashboard"))
@@ -1199,11 +1219,6 @@ def issue_book():
             flash("Only verified students can borrow books.", "warning")
             return redirect(url_for("issue_book"))
 
-        if book.available_copies <= 0:
-
-            flash("This book is currently unavailable.", "danger")
-            return redirect(url_for("issue_book"))
-
         existing_issue = Transaction.query.filter_by(
             student_id=student_id,
             book_id=book_id,
@@ -1231,10 +1246,23 @@ def issue_book():
             status="Issued"
         )
 
-        book.available_copies -= 1
-
+        claimed = db.session.execute(
+            update(Book)
+            .where(Book.book_id == book_id, Book.available_copies > 0)
+            .values(available_copies=Book.available_copies - 1)
+            .execution_options(synchronize_session=False)
+        )
+        if claimed.rowcount != 1:
+            db.session.rollback()
+            flash("This book is currently unavailable.", "danger")
+            return redirect(url_for("issue_book"))
         db.session.add(transaction)
-        db.session.commit()
+        try:
+            db.session.commit()
+        except IntegrityError:
+            db.session.rollback()
+            flash("This student already has an active loan for this book.", "warning")
+            return redirect(url_for("issue_book"))
 
         flash(
             f"Book issued successfully. Due date: {due_date.isoformat()}",
@@ -1282,10 +1310,26 @@ def renew_book(transaction_id):
     except (TypeError, ValueError):
         flash("This loan has an invalid due date and cannot be renewed.", "danger")
         return redirect(url_for("my_borrowings" if current_user.role == "student" else "transactions"))
-    transaction.due_date = (max(date.today(), current_due) + timedelta(days=LOAN_PERIOD_DAYS)).isoformat()
-    transaction.renewal_count = (transaction.renewal_count or 0) + 1
+    new_due_date = (max(date.today(), current_due) + timedelta(days=LOAN_PERIOD_DAYS)).isoformat()
+    old_count = transaction.renewal_count or 0
+    renewed = db.session.execute(
+        update(Transaction)
+        .where(
+            Transaction.transaction_id == transaction_id,
+            Transaction.status == "Issued",
+            Transaction.renewal_count == old_count,
+            Transaction.due_date == transaction.due_date,
+            Transaction.renewal_count < MAX_RENEWALS,
+        )
+        .values(due_date=new_due_date, renewal_count=old_count + 1)
+        .execution_options(synchronize_session=False)
+    )
+    if renewed.rowcount != 1:
+        db.session.rollback()
+        flash("This loan changed while the renewal was being processed. Please refresh and try again.", "warning")
+        return redirect(url_for("my_borrowings" if current_user.role == "student" else "transactions"))
     db.session.commit()
-    flash(f"Loan renewed until {transaction.due_date}.", "success")
+    flash(f"Loan renewed until {new_due_date}.", "success")
     return redirect(url_for("my_borrowings" if current_user.role == "student" else "transactions"))
 
 
@@ -1320,7 +1364,12 @@ def reserve_book(book_id):
         requested_at=date.today().isoformat(),
         status="Pending"
     ))
-    db.session.commit()
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        flash("You already have a pending reservation for this book.", "info")
+        return redirect(url_for("books"))
     flash("Book reservation added.", "success")
     return redirect(url_for("my_borrowings"))
 
@@ -1328,7 +1377,7 @@ def reserve_book(book_id):
 @app.route("/reservations")
 @login_required
 def reservations():
-    if not _role_required("super_admin", "librarian"):
+    if not _role_required(*LIBRARY_STAFF_ROLES):
         flash("You are not authorized to view reservations.", "danger")
         return redirect(url_for("dashboard"))
     reservation_list = Reservation.query.filter_by(status="Pending").order_by(
@@ -1340,7 +1389,7 @@ def reservations():
 @app.route("/reservations/<int:reservation_id>/issue", methods=["POST"])
 @login_required
 def issue_reservation(reservation_id):
-    if not _role_required("super_admin", "librarian"):
+    if not _role_required(*LIBRARY_STAFF_ROLES):
         flash("You are not authorized to issue reservations.", "danger")
         return redirect(url_for("dashboard"))
 
@@ -1349,7 +1398,7 @@ def issue_reservation(reservation_id):
         flash("Reservation is no longer pending.", "warning")
         return redirect(url_for("reservations"))
     book = db.session.get(Book, reservation.book_id)
-    if not book or book.available_copies <= 0:
+    if not book:
         flash("The reserved book is not currently available.", "warning")
         return redirect(url_for("reservations"))
     student = db.session.get(Student, reservation.student_id)
@@ -1378,10 +1427,33 @@ def issue_reservation(reservation_id):
         status="Issued",
         renewal_count=0
     )
-    book.available_copies -= 1
-    reservation.status = "Fulfilled"
     db.session.add(transaction)
-    db.session.commit()
+    claimed = db.session.execute(
+        update(Book)
+        .where(Book.book_id == book.book_id, Book.available_copies > 0)
+        .values(available_copies=Book.available_copies - 1)
+        .execution_options(synchronize_session=False)
+    )
+    if claimed.rowcount != 1:
+        db.session.rollback()
+        flash("The reserved book is not currently available.", "warning")
+        return redirect(url_for("reservations"))
+    fulfilled = db.session.execute(
+        update(Reservation)
+        .where(Reservation.reservation_id == reservation_id, Reservation.status == "Pending")
+        .values(status="Fulfilled")
+        .execution_options(synchronize_session=False)
+    )
+    if fulfilled.rowcount != 1:
+        db.session.rollback()
+        flash("Reservation is no longer pending.", "warning")
+        return redirect(url_for("reservations"))
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        flash("The student already has an active loan for this book.", "warning")
+        return redirect(url_for("reservations"))
     flash("Reserved book issued successfully.", "success")
     return redirect(url_for("reservations"))
 
@@ -1394,11 +1466,7 @@ def issue_reservation(reservation_id):
 @login_required
 def transactions():
 
-    if current_user.role not in [
-        "super_admin",
-        "librarian",
-        "finance_admin"
-    ]:
+    if not _role_required(*LIBRARY_STAFF_ROLES, "finance_admin"):
 
         flash("You are not authorized to view transactions.", "danger")
         return redirect(url_for("dashboard"))
@@ -1519,6 +1587,10 @@ def restore_backup():
             with zipfile.ZipFile(archive_path) as archive:
                 temp_root = Path(temp_dir).resolve()
                 for member in archive.infolist():
+                    if stat.S_ISLNK(member.external_attr >> 16):
+                        raise ValueError("Backup contains an unsafe symbolic link")
+                    if member.filename not in {"library.db", "uploads", "uploads/"} and not member.filename.startswith("uploads/"):
+                        raise ValueError("Backup contains an unexpected file")
                     target = (Path(temp_dir) / member.filename).resolve()
                     try:
                         target.relative_to(temp_root)
@@ -1545,7 +1617,7 @@ def restore_backup():
             if restored_uploads.exists():
                 shutil.copytree(restored_uploads, UPLOAD_DIR, dirs_exist_ok=True)
             flash("Backup restored. A pre-restore backup was created first.", "success")
-        except (OSError, ValueError, zipfile.BadZipFile) as error:
+        except (OSError, ValueError, sqlite3.DatabaseError, zipfile.BadZipFile) as error:
             flash(f"Backup restore failed: {error}", "danger")
     return redirect(url_for("dashboard"))
 
@@ -1558,38 +1630,45 @@ def restore_backup():
 @login_required
 def return_book(transaction_id):
 
-    if current_user.role not in ["super_admin", "librarian"]:
+    if not _role_required(*LIBRARY_STAFF_ROLES):
 
         flash("You are not authorized to return books.", "danger")
         return redirect(url_for("dashboard"))
 
-    transaction = db.session.get(
-        Transaction,
-        transaction_id
-    )
-
+    transaction = db.session.get(Transaction, transaction_id)
     if not transaction:
 
         flash("Transaction not found.", "warning")
         return redirect(url_for("transactions"))
 
-    if transaction.status != "Issued":
-
-        flash("This book has already been returned.", "warning")
-        return redirect(url_for("transactions"))
-
-    book = db.session.get(Book, transaction.book_id)
+    book_id = transaction.book_id
+    book = db.session.get(Book, book_id)
 
     if not book:
 
         flash("Associated book record was not found.", "danger")
         return redirect(url_for("transactions"))
 
-    transaction.return_date = date.today().isoformat()
-    transaction.status = "Returned"
-
-    book.available_copies += 1
-
+    returned = db.session.execute(
+        update(Transaction)
+        .where(Transaction.transaction_id == transaction_id, Transaction.status == "Issued")
+        .values(status="Returned", return_date=date.today().isoformat())
+        .execution_options(synchronize_session=False)
+    )
+    if returned.rowcount != 1:
+        db.session.rollback()
+        flash("This book has already been returned.", "warning")
+        return redirect(url_for("transactions"))
+    restored = db.session.execute(
+        update(Book)
+        .where(Book.book_id == book_id, Book.available_copies < Book.total_copies)
+        .values(available_copies=Book.available_copies + 1)
+        .execution_options(synchronize_session=False)
+    )
+    if restored.rowcount != 1:
+        db.session.rollback()
+        flash("Inventory is inconsistent; the return was not applied.", "danger")
+        return redirect(url_for("transactions"))
     db.session.commit()
 
     flash("Book returned successfully.", "success")
@@ -1734,7 +1813,7 @@ def _fetch_open_library(search, page=1):
 @login_required
 def google_books():
 
-    if current_user.role not in ["super_admin", "librarian"]:
+    if not _role_required(*LIBRARY_STAFF_ROLES):
         flash("You are not authorized to use this feature.", "danger")
         return redirect(url_for("dashboard"))
 
@@ -1789,7 +1868,7 @@ def google_books():
 
     """Legacy inline Google Books implementation retained below for history only.
 
-    if current_user.role not in ["super_admin", "librarian"]:
+    if not _role_required(*LIBRARY_STAFF_ROLES):
 
         flash("You are not authorized to use this feature.", "danger")
         return redirect(url_for("dashboard"))
@@ -1913,7 +1992,7 @@ def google_books():
 @login_required
 def add_google_book():
 
-    if current_user.role not in ["super_admin", "librarian"]:
+    if not _role_required(*LIBRARY_STAFF_ROLES):
 
         flash("You are not authorized to add books.", "danger")
         return redirect(url_for("dashboard"))
@@ -1931,79 +2010,12 @@ def add_google_book():
         copies=request.form.get("copies", type=int) or 1,
     ))
 
-    title = request.form.get("title", "").strip()
-    author = request.form.get("author", "").strip()
-    isbn = request.form.get("isbn", "").strip()
-    publisher = request.form.get("publisher", "").strip()
-    publication_year = request.form.get("publication_year", "").strip()
-    category = request.form.get("category", "").strip()
-    description = request.form.get("description", "").strip()
-    cover_url = request.form.get("cover_url", "").strip()
-
-    copies = request.form.get("copies", type=int)
-
-    if not title or not author or copies is None or copies <= 0:
-
-        flash(
-            "Please enter valid book details and copies.",
-            "warning"
-        )
-
-        return redirect(url_for("google_books"))
-
-    if isbn:
-
-        existing_book = Book.query.filter_by(
-            isbn=isbn
-        ).first()
-
-    else:
-
-        existing_book = Book.query.filter(
-            db.and_(
-                Book.title.ilike(title),
-                Book.author.ilike(author)
-            )
-        ).first()
-
-    if existing_book:
-
-        flash(
-            "This book already exists in your catalogue.",
-            "warning"
-        )
-
-        return redirect(url_for("books"))
-
-    book = Book(
-        title=title,
-        author=author,
-        isbn=isbn or None,
-        publisher=publisher or None,
-        publication_year=publication_year or None,
-        category=category or None,
-        description=description or None,
-        cover_url=cover_url or None,
-        total_copies=copies,
-        available_copies=copies
-    )
-
-    db.session.add(book)
-    db.session.commit()
-
-    flash(
-        "Book added to your catalogue successfully!",
-        "success"
-    )
-
-    return redirect(url_for("books"))
-
 
 # =====================================================
 # 19. LOGOUT
 # =====================================================
 
-@app.route("/logout")
+@app.route("/logout", methods=["POST"])
 @login_required
 def logout():
 

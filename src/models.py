@@ -1,3 +1,4 @@
+from sqlalchemy import Index, text
 from src.extensions import db
 
 class Book(db.Model):
@@ -52,6 +53,15 @@ class Transaction(db.Model):
     status = db.Column(db.String, nullable=False)
     renewal_count = db.Column(db.Integer, nullable=False, default=0)
 
+    __table_args__ = (
+        Index(
+            "uq_transactions_active_student_book",
+            "student_id", "book_id", unique=True,
+            sqlite_where=text("status = 'Issued'"),
+            postgresql_where=text("status = 'Issued'"),
+        ),
+    )
+
     book = db.relationship("Book", backref="transactions")
     student = db.relationship("Student", backref="transactions")
 
@@ -81,6 +91,15 @@ class Reservation(db.Model):
     student_id = db.Column(db.Integer, db.ForeignKey("students.student_id"), nullable=False)
     requested_at = db.Column(db.String(25), nullable=False)
     status = db.Column(db.String(20), nullable=False, default="Pending")
+
+    __table_args__ = (
+        Index(
+            "uq_reservations_pending_student_book",
+            "student_id", "book_id", unique=True,
+            sqlite_where=text("status = 'Pending'"),
+            postgresql_where=text("status = 'Pending'"),
+        ),
+    )
 
     book = db.relationship("Book", backref="reservations")
     student = db.relationship("Student", backref="reservations")

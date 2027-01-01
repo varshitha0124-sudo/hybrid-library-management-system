@@ -1,4 +1,8 @@
 from pathlib import Path
+import json
+from urllib.error import URLError
+
+import pytest
 
 import app as app_module
 from sqlalchemy.engine import make_url
@@ -41,32 +45,22 @@ def test_render_uses_free_service_without_persistent_disk():
     assert 'LIBRARY_DEMO_MODE\n        value: "1"' in render
 
 
-def test_due_date_backfill_is_not_sqlite_specific():
-    source = Path("app.py").read_text(encoding="utf-8")
-    assert "date(issue_date, '+21 days')" not in source
-    assert "_backfill_missing_due_dates()" in source
+def test_flask_migrate_configuration_and_reviewed_baseline_exist():
+    migration_dir = Path("migrations")
+    assert migration_dir.joinpath("env.py").is_file()
+    assert migration_dir.joinpath("alembic.ini").is_file()
+    baseline = migration_dir / "versions" / "0001_initial_schema.py"
+    assert baseline.is_file()
+    assert str(migration_dir.resolve()) == app_module.migrate.directory
 
 
-def test_due_date_backfill_preserves_iso_dates():
-    with app_module.app.app_context():
-        book = app_module.Book(
-            title="Backfill book", author="Author", total_copies=1, available_copies=1
-        )
-        student = app_module.Student(name="Backfill student", email="backfill@example.com")
-        app_module.db.session.add_all([book, student])
-        app_module.db.session.flush()
-        transaction = app_module.Transaction(
-            book_id=book.book_id,
-            student_id=student.student_id,
-            issue_date="2027-01-01",
-            status="Issued",
-        )
-        app_module.db.session.add(transaction)
-        app_module.db.session.commit()
+def test_existing_local_sqlite_is_not_changed_during_startup(monkeypatch):
+    def unexpected_create_all():
+        raise AssertionError("existing local database must not be initialized automatically")
 
-        app_module._backfill_missing_due_dates()
-
-        assert transaction.due_date == "2027-01-22"
+    monkeypatch.setattr(app_module.db, "create_all", unexpected_create_all)
+    monkeypatch.setitem(app_module.app.config, "PRODUCTION_DATABASE", False)
+    assert app_module._initialise_new_local_database() is False
 
 
 def test_storage_configuration_ignores_whitespace_only_values(monkeypatch):
@@ -74,3 +68,77 @@ def test_storage_configuration_ignores_whitespace_only_values(monkeypatch):
     monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "service-role-key")
     monkeypatch.setenv("SUPABASE_STORAGE_BUCKET", "library-books")
     assert storage.configured() is False
+
+
+def test_complete_supabase_configuration_is_usable(monkeypatch):
+    monkeypatch.setenv("SUPABASE_URL", "https://project.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "test-service-role-key")
+    monkeypatch.setenv("SUPABASE_STORAGE_BUCKET", "library-books")
+    assert storage.configuration_error() is None
+    assert storage.configured() is True
+
+
+@pytest.mark.parametrize("missing", storage.SUPABASE_CONFIG_KEYS)
+def test_missing_supabase_configuration_is_reported_without_values(monkeypatch, missing):
+    monkeypatch.setenv("SUPABASE_URL", "https://project.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "test-service-role-key")
+    monkeypatch.setenv("SUPABASE_STORAGE_BUCKET", "library-books")
+    monkeypatch.delenv(missing, raising=False)
+    error = storage.configuration_error()
+    assert missing in error
+    assert "test-service-role-key" not in error
+
+
+def test_supabase_configuration_strips_whitespace_before_use(monkeypatch):
+    monkeypatch.setenv("SUPABASE_URL", "  https://project.supabase.co/  ")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "  test-service-role-key  ")
+    monkeypatch.setenv("SUPABASE_STORAGE_BUCKET", "  library-books  ")
+    assert storage.configured() is True
+    assert storage._object_url("books/example.pdf").startswith(
+        "https://project.supabase.co/storage/v1/object/library-books/"
+    )
+    assert storage._headers()["Authorization"] == "Bearer test-service-role-key"
+
+
+def test_invalid_supabase_url_is_rejected(monkeypatch):
+    monkeypatch.setenv("SUPABASE_URL", "not-a-url")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "test-service-role-key")
+    monkeypatch.setenv("SUPABASE_STORAGE_BUCKET", "library-books")
+    assert "SUPABASE_URL" in storage.configuration_error()
+
+
+def test_signed_url_sends_expiration_and_handles_storage_failure(monkeypatch):
+    monkeypatch.setenv("SUPABASE_URL", "https://project.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "test-service-role-key")
+    monkeypatch.setenv("SUPABASE_STORAGE_BUCKET", "library-books")
+    observed = {}
+
+    class Response:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def read(self):
+            return b'{"signedURL":"/object/sign/library-books/books/test.pdf?token=x"}'
+
+    def fake_urlopen(request, timeout):
+        observed["timeout"] = timeout
+        observed["payload"] = json.loads(request.data.decode())
+        return Response()
+
+    monkeypatch.setattr(storage, "urlopen", fake_urlopen)
+    signed = storage.signed_url("books/test.pdf", expires_in=120)
+    assert signed.startswith("https://project.supabase.co/object/sign/")
+    assert observed == {"timeout": 15, "payload": {"expiresIn": 120}}
+
+    monkeypatch.setattr(storage, "urlopen", lambda *args, **kwargs: (_ for _ in ()).throw(URLError("offline")))
+    with pytest.raises(storage.StorageError):
+        storage.signed_url("books/test.pdf")
+
+
+def test_production_startup_fails_before_database_access_when_storage_is_incomplete(monkeypatch):
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_SERVICE_ROLE_KEY", raising=False)
+    monkeypatch.delenv("SUPABASE_STORAGE_BUCKET", raising=False)
+    with pytest.raises(RuntimeError, match="Production PostgreSQL requires valid Supabase Storage configuration"):
+        app_module._validate_production_storage("postgresql+psycopg2://placeholder")
