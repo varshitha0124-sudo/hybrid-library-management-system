@@ -12,6 +12,8 @@ services:
         value: "1"
       - key: LIBRARY_DEMO_MODE
         value: "1"
+      - key: LIBRARY_ENABLE_SUPER_ADMIN_SETUP
+        value: "0"
       - key: LIBRARY_SECRET_KEY
         sync: false
       - key: SUPER_ADMIN_SETUP_TOKEN

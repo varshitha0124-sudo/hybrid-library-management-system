@@ -24,12 +24,11 @@ REAL_DATA_DIR = PROJECT_ROOT / "data"
 if DEMO_DATA_DIR.resolve() == REAL_DATA_DIR.resolve():
     raise RuntimeError("Demo data directory must never be the real data directory")
 
-os.environ["LIBRARY_DATA_DIR"] = str(DEMO_DATA_DIR)
-os.environ["LIBRARY_UPLOAD_DIR"] = str(DEMO_UPLOAD_DIR)
-os.environ["LIBRARY_DEMO_MODE"] = "1"
-os.environ.setdefault("LIBRARY_SECRET_KEY", secrets.token_urlsafe(32))
-
 sys.path.insert(0, str(PROJECT_ROOT))
+from src.demo_seed_safety import configure_demo_seed_environment  # noqa: E402
+
+configure_demo_seed_environment(os.environ, DEMO_DATA_DIR, DEMO_UPLOAD_DIR)
+os.environ.setdefault("LIBRARY_SECRET_KEY", secrets.token_urlsafe(32))
 
 from app import (  # noqa: E402
     Book,

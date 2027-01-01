@@ -384,27 +384,45 @@ def register():
 
 @app.route("/setup/super-admin", methods=["GET", "POST"])
 def setup_super_admin():
-    if app.config["DEMO_MODE"]:
+    if app.config["DEMO_MODE"] and os.getenv("LIBRARY_ENABLE_SUPER_ADMIN_SETUP", "0") != "1":
         return "Super Admin setup is disabled in the public demo environment.", 404
-
-    if User.query.filter_by(role="super_admin").first():
-        return "Super Admin setup is already complete.", 404
 
     setup_token = os.getenv("SUPER_ADMIN_SETUP_TOKEN")
     if not setup_token:
         return "Super Admin setup is disabled until SUPER_ADMIN_SETUP_TOKEN is configured.", 503
 
-    if request.method == "POST":
-        supplied_token = request.form.get("setup_token", "")
-        name = request.form.get("name", "").strip()
-        email = _normalise_email(request.form.get("email", "").strip())
-        password = request.form.get("password", "")
-        if not secrets.compare_digest(supplied_token, setup_token):
-            flash("Invalid setup token.", "danger")
-        elif not name or not email or len(password) < 12:
-            flash("Name, email and a password of at least 12 characters are required.", "warning")
-        elif User.query.filter_by(email=email).first():
-            flash("Email is already registered.", "danger")
+    if request.method == "GET":
+        try:
+            if User.query.filter_by(role="super_admin").first():
+                return "Super Admin setup is already complete.", 404
+        except SQLAlchemyError:
+            db.session.rollback()
+            return "Account setup is temporarily unavailable.", 503
+        return render_template("setup_super_admin.html")
+
+    supplied_token = request.form.get("setup_token", "")
+    name = request.form.get("name", "").strip()
+    email = _normalise_email(request.form.get("email", "").strip())
+    password = request.form.get("password", "")
+    if not secrets.compare_digest(supplied_token, setup_token):
+        flash("Invalid setup token.", "danger")
+        return render_template("setup_super_admin.html"), 403
+    if not name or not email or len(password) < 12:
+        flash("Name, valid email and a password of at least 12 characters are required.", "warning")
+        return render_template("setup_super_admin.html"), 400
+
+    try:
+        if db.engine.dialect.name == "postgresql":
+            db.session.execute(db.text("SELECT pg_advisory_xact_lock(731942680114)"))
+        elif db.engine.dialect.name == "sqlite":
+            db.session.execute(db.text("BEGIN IMMEDIATE"))
+        if User.query.filter_by(role="super_admin").first():
+            db.session.rollback()
+            return "Super Admin setup is already complete.", 404
+        if User.query.filter_by(email=email).first():
+            db.session.rollback()
+            flash("Email is already registered. Existing accounts were not changed.", "danger")
+            return render_template("setup_super_admin.html"), 409
         else:
             user = User(name=name, email=email, role="super_admin", is_active=True)
             user.set_password(password)
@@ -412,7 +430,12 @@ def setup_super_admin():
             db.session.commit()
             flash("Super Admin created. You can now log in.", "success")
             return redirect(url_for("login"))
-    return render_template("setup_super_admin.html")
+    except IntegrityError:
+        db.session.rollback()
+        return "Super Admin setup is already complete or the email is already registered.", 409
+    except SQLAlchemyError:
+        db.session.rollback()
+        return "Account setup is temporarily unavailable.", 503
 
 
 # =====================================================

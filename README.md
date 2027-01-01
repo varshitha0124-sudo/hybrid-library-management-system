@@ -94,7 +94,26 @@ $env:LIBRARY_SECRET_KEY = "generate-a-demo-only-random-value"
 & .\.venv\Scripts\python.exe app.py
 ```
 
-Demo accounts are listed in [DEMO_CREDENTIALS.md](./DEMO_CREDENTIALS.md). They are fictional and must not be reused in production. Demo mode disables Super Admin bootstrap, book deletion and backup restore. The seeder is idempotent and includes fictional physical, digital and hybrid catalogue records plus transactions, fines, reservations and reading progress.
+Demo accounts are listed in [DEMO_CREDENTIALS.md](./DEMO_CREDENTIALS.md). They are fictional and must not be reused in production. Demo mode disables Super Admin bootstrap by default, book deletion and backup restore. The seeder is idempotent and includes fictional physical, digital and hybrid catalogue records plus transactions, fines, reservations and reading progress.
+
+The demo seeder refuses to run when `DATABASE_URL` is set. It uses only the
+isolated local `demo_data/` SQLite database and `demo_uploads/` directory; it
+cannot seed Neon. Render does not run this seeder during startup. Do not add it
+to the Render start command.
+
+### One-time production Super Admin setup
+
+Render keeps `LIBRARY_ENABLE_SUPER_ADMIN_SETUP=0` by default. To bootstrap an
+empty administrative surface safely, temporarily set this variable to `1` in
+the existing Render service and set a strong random `SUPER_ADMIN_SETUP_TOKEN`
+there. Open `/setup/super-admin`, provide the token, your own email, name and a
+unique password of at least 12 characters. The endpoint is CSRF protected,
+checks the token server-side and creates only the first Super Admin. Concurrent
+requests are serialized by a PostgreSQL advisory transaction lock. Existing
+accounts are never changed; using an existing email is rejected. After setup,
+set `LIBRARY_ENABLE_SUPER_ADMIN_SETUP=0` again. Keep the token private and
+rotate/remove it after bootstrap. Verify using a read-only Neon query selecting
+only `email`, `role` and `is_active`; never select `password_hash`.
 
 ## Testing
 

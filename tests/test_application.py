@@ -56,25 +56,71 @@ def seed_student(name="Test Student", email="student@example.com"):
     return student
 
 
-def test_first_time_super_admin_bootstrap_and_registration(client, app):
+def test_first_time_super_admin_bootstrap_and_registration(client, app, monkeypatch):
+    monkeypatch.setitem(app.config, "DEMO_MODE", True)
+    monkeypatch.delenv("LIBRARY_ENABLE_SUPER_ADMIN_SETUP", raising=False)
+    assert client.get("/setup/super-admin").status_code == 404
+    monkeypatch.setenv("LIBRARY_ENABLE_SUPER_ADMIN_SETUP", "1")
+    monkeypatch.delenv("SUPER_ADMIN_SETUP_TOKEN", raising=False)
+    assert client.get("/setup/super-admin").status_code == 503
+    monkeypatch.setenv("SUPER_ADMIN_SETUP_TOKEN", "test-setup-token")
+
+    existing = User(name="Friend Student", email="friend-student-existing@example.com", role="student", is_active=True)
+    existing.set_password("UnchangedStudentPassword123!")
+    existing_profile = Student(name=existing.name, email=existing.email, verification_status="Verified")
+    db.session.add_all([existing, existing_profile])
+    db.session.commit()
+    original_hash = existing.password_hash
     token = csrf_token(client, "/setup/super-admin")
     response = client.post("/setup/super-admin", data={
+        "setup_token": "wrong-token", "name": "Blocked", "email": "blocked@example.test",
+        "password": "AValidPassword123!", "csrf_token": token,
+    })
+    assert response.status_code == 403
+    assert User.query.filter_by(role="super_admin").count() == 0
+    token = csrf_token(client, "/setup/super-admin")
+    response = client.post("/setup/super-admin", data={
+        "setup_token": "test-setup-token", "name": "Attempted Overwrite",
+        "email": existing.email, "password": "AnotherPassword123!", "csrf_token": token,
+    })
+    assert response.status_code == 409
+    db.session.expire_all()
+    unchanged = User.query.filter_by(email=existing.email).one()
+    assert unchanged.role == "student" and unchanged.password_hash == original_hash
+
+    monkeypatch.setitem(app.config, "WTF_CSRF_ENABLED", False)
+    setup_client_a = app.test_client()
+    setup_client_b = app.test_client()
+    setup_payload_a = {
         "setup_token": "test-setup-token",
         "name": "First Admin",
         "email": "admin@example.com",
         "password": "AdminPassword123!",
-        "csrf_token": token,
-    })
-    assert response.status_code == 302
+    }
+    setup_payload_b = dict(setup_payload_a)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(
+            lambda args: args[0].post("/setup/super-admin", data=args[1]),
+            ((setup_client_a, setup_payload_a), (setup_client_b, setup_payload_b)),
+        ))
+    assert sorted(response.status_code for response in results) == [302, 404]
     admin = User.query.filter_by(email="admin@example.com").one()
     assert admin.role == "super_admin"
     assert admin.password_hash != "AdminPassword123!"
     assert admin.check_password("AdminPassword123!")
+    unchanged = db.session.get(User, existing.user_id)
+    assert unchanged.role == "student" and unchanged.is_active is True
+    assert unchanged.password_hash == original_hash
+    assert client.get("/setup/super-admin").status_code == 404
     login(client, "admin@example.com")
     assert client.get("/logout").status_code == 405
     token = csrf_token(client, "/account")
     assert client.post("/logout", data={"csrf_token": token}).status_code == 302
     assert client.get("/dashboard").status_code == 302
+
+    student_client = app.test_client()
+    login(student_client, existing.email, "UnchangedStudentPassword123!")
+    assert student_client.get("/my-borrowings").status_code == 200
 
     token = csrf_token(client, "/register")
     response = client.post("/register", data={
