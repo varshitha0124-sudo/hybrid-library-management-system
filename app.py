@@ -83,7 +83,11 @@ def _normalise_database_url(value):
         else:
             break
     if database_url.startswith("postgres://"):
-        database_url = "postgresql://" + database_url[len("postgres://"):]
+        database_url = "postgresql+psycopg2://" + database_url[len("postgres://"):]
+    elif database_url.startswith("postgresql://"):
+        database_url = "postgresql+psycopg2://" + database_url[len("postgresql://"):]
+    elif database_url.startswith("postgresql+psycopg://"):
+        database_url = "postgresql+psycopg2://" + database_url[len("postgresql+psycopg://"):]
     return database_url
 
 

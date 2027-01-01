@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import app as app_module
+from sqlalchemy.engine import make_url
 from src import storage
 
 
@@ -14,9 +15,22 @@ def test_local_storage_and_sqlite_remain_defaults(monkeypatch):
 
 
 def test_database_url_normalizer_handles_render_copy_paste_wrappers():
-    assert app_module._normalise_database_url(
+    normalized_url = app_module._normalise_database_url(
         '"DATABASE_URL=postgres://user:password@host/db?sslmode=require"'
-    ) == "postgresql://user:password@host/db?sslmode=require"
+    )
+    assert normalized_url == "postgresql+psycopg2://user:password@host/db?sslmode=require"
+    assert make_url(normalized_url).drivername == "postgresql+psycopg2"
+    assert app_module._normalise_database_url(
+        "postgresql://user:password@host/db"
+    ) == "postgresql+psycopg2://user:password@host/db"
+    assert app_module._normalise_database_url(
+        "postgresql+psycopg://user:password@host/db"
+    ) == "postgresql+psycopg2://user:password@host/db"
+
+
+def test_postgresql_driver_dependency_is_present():
+    requirements = Path("requirements.txt").read_text(encoding="utf-8").splitlines()
+    assert any(requirement.lower().startswith("psycopg2-binary") for requirement in requirements)
 
 
 def test_render_uses_free_service_without_persistent_disk():
