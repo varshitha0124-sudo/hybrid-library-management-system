@@ -24,7 +24,8 @@ from dotenv import load_dotenv
 from email_validator import EmailNotValidError, validate_email
 from flask_migrate import Migrate
 from sqlalchemy import update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from flask import (
     Flask,
@@ -97,9 +98,26 @@ def _normalise_database_url(value):
     return database_url
 
 
+def _database_engine_options(database_url):
+    """Keep PostgreSQL pooled connections alive across managed-host idle periods."""
+    if not (database_url or "").startswith("postgresql"):
+        return {}
+    query = make_url(database_url).query
+    sslmode = query.get("sslmode", "require")
+    return {
+        "pool_pre_ping": True,
+        "pool_recycle": 300,
+        "pool_size": 5,
+        "max_overflow": 2,
+        "pool_timeout": 30,
+        "connect_args": {"sslmode": sslmode},
+    }
+
+
 database_url = _normalise_database_url(os.getenv("DATABASE_URL", ""))
 app.config["SQLALCHEMY_DATABASE_URI"] = database_url or f"sqlite:///{(DATA_DIR / 'library.db').as_posix()}"
 app.config["PRODUCTION_DATABASE"] = database_url.startswith("postgresql")
+app.config["SQLALCHEMY_ENGINE_OPTIONS"] = _database_engine_options(database_url)
 
 
 def _validate_production_storage(database_url):
@@ -417,9 +435,13 @@ def login():
             flash("Too many failed sign-in attempts. Please wait 15 minutes and try again.", "danger")
             return render_template("login.html"), 429
 
-        user = User.query.filter_by(email=email).first()
-
-        student = Student.query.filter_by(email=email).first()
+        try:
+            user = User.query.filter_by(email=email).first()
+            student = Student.query.filter_by(email=email).first()
+        except SQLAlchemyError:
+            db.session.rollback()
+            flash("Sign-in is temporarily unavailable. Please try again shortly.", "warning")
+            return render_template("login.html"), 503
         if user and user.is_active and user.check_password(password):
             _login_clear_failures(email)
             if user.role == "student" and (not student or student.verification_status != "Verified"):

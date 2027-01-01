@@ -1,6 +1,9 @@
 from pathlib import Path
 import json
+import re
 from urllib.error import URLError
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session
 
 import pytest
 
@@ -30,6 +33,42 @@ def test_database_url_normalizer_handles_render_copy_paste_wrappers():
     assert app_module._normalise_database_url(
         "postgresql+psycopg://user:password@host/db"
     ) == "postgresql+psycopg2://user:password@host/db"
+
+
+def test_postgresql_engine_options_enable_stale_connection_checks_and_ssl():
+    options = app_module._database_engine_options("postgresql+psycopg2://user:pass@host/db")
+    assert options["pool_pre_ping"] is True
+    assert options["pool_recycle"] == 300
+    assert options["pool_size"] == 5
+    assert options["max_overflow"] == 2
+    assert options["pool_timeout"] == 30
+    assert options["connect_args"] == {"sslmode": "require"}
+    explicit = app_module._database_engine_options(
+        "postgresql+psycopg2://user:pass@host/db?sslmode=verify-full"
+    )
+    assert explicit["connect_args"]["sslmode"] == "verify-full"
+    assert app_module._database_engine_options("sqlite:///local.db") == {}
+
+
+def test_login_database_error_rolls_back_without_retry(client, app, monkeypatch):
+    calls = {"execute": 0, "rollback": 0}
+
+    def fail_execute(*args, **kwargs):
+        calls["execute"] += 1
+        raise OperationalError("SELECT", {}, RuntimeError("stale connection"))
+
+    def rollback(_session):
+        calls["rollback"] += 1
+
+    monkeypatch.setattr(Session, "execute", fail_execute)
+    monkeypatch.setattr(Session, "rollback", rollback)
+    response = client.get("/login")
+    token = re.search(r'name="csrf_token" value="([^"]+)"', response.get_data(as_text=True)).group(1)
+    response = client.post("/login", data={
+        "email": "db-outage@example.com", "password": "not-logged-or-retried", "csrf_token": token,
+    })
+    assert response.status_code == 503
+    assert calls == {"execute": 1, "rollback": 1}
 
 
 def test_postgresql_driver_dependency_is_present():
