@@ -121,6 +121,27 @@ def load_user(user_id):
         return None
 
 
+def _backfill_missing_due_dates():
+    """Backfill legacy loan due dates without database-specific SQL.
+
+    The old implementation used SQLite's date modifier function.  That
+    statement is executed while Gunicorn imports this module,
+    so it prevents PostgreSQL deployments from starting.  Keeping the
+    conversion in Python also preserves the existing string date format on
+    both SQLite and PostgreSQL.
+    """
+    changed = False
+    for transaction in Transaction.query.filter(Transaction.due_date.is_(None)).all():
+        try:
+            issue_date = date.fromisoformat(str(transaction.issue_date))
+        except (TypeError, ValueError):
+            continue
+        transaction.due_date = (issue_date + timedelta(days=21)).isoformat()
+        changed = True
+    if changed:
+        db.session.commit()
+
+
 # =====================================================
 # 4. DATABASE TABLES AND MIGRATIONS
 # =====================================================
@@ -198,15 +219,9 @@ with app.app_context():
                 )
             )
 
-        connection.execute(
-            db.text(
-                """
-                UPDATE transactions
-                SET due_date = date(issue_date, '+21 days')
-                WHERE due_date IS NULL
-                """
-            )
-        )
+        # The legacy SQLite date modifier is not valid PostgreSQL.  The
+        # portable ORM backfill runs after all legacy columns exist and leaves
+        # malformed legacy dates unchanged.
 
     if "renewal_count" not in transaction_columns:
         with db.engine.begin() as connection:
@@ -216,6 +231,8 @@ with app.app_context():
             connection.execute(db.text(
                 "UPDATE transactions SET renewal_count = 0 WHERE renewal_count IS NULL"
             ))
+
+    _backfill_missing_due_dates()
 
 
 def _overdue_amount(transaction):

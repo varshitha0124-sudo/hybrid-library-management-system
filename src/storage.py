@@ -9,7 +9,11 @@ class StorageError(RuntimeError):
     pass
 
 def configured():
-    return bool(os.getenv("SUPABASE_URL") and os.getenv("SUPABASE_SERVICE_ROLE_KEY") and os.getenv("SUPABASE_STORAGE_BUCKET"))
+    return all(os.getenv(name, "").strip() for name in (
+        "SUPABASE_URL",
+        "SUPABASE_SERVICE_ROLE_KEY",
+        "SUPABASE_STORAGE_BUCKET",
+    ))
 
 def _headers(content_type=None):
     key = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
