@@ -13,6 +13,12 @@ def test_local_storage_and_sqlite_remain_defaults(monkeypatch):
     assert app_module.app.config["SQLALCHEMY_DATABASE_URI"].startswith("sqlite:///")
 
 
+def test_database_url_normalizer_handles_render_copy_paste_wrappers():
+    assert app_module._normalise_database_url(
+        '"DATABASE_URL=postgres://user:password@host/db?sslmode=require"'
+    ) == "postgresql://user:password@host/db?sslmode=require"
+
+
 def test_render_uses_free_service_without_persistent_disk():
     render = Path("render.yaml").read_text(encoding="utf-8")
     assert "plan: free" in render

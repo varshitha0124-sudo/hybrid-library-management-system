@@ -71,9 +71,23 @@ if not configured_secret and os.getenv("LIBRARY_DEMO_MODE", "0") != "1":
     raise RuntimeError("LIBRARY_SECRET_KEY must be configured before starting the application")
 app.config["SECRET_KEY"] = configured_secret or secrets.token_urlsafe(32)
 
-database_url = os.getenv("DATABASE_URL", "").strip()
-if database_url.startswith("postgres://"):
-    database_url = "postgresql://" + database_url[len("postgres://"):]
+
+def _normalise_database_url(value):
+    """Normalize common dashboard copy/paste wrappers around a database URL."""
+    database_url = (value or "").strip()
+    for _ in range(2):
+        if len(database_url) >= 2 and database_url[0] == database_url[-1] and database_url[0] in {"'", '"'}:
+            database_url = database_url[1:-1].strip()
+        if database_url.startswith("DATABASE_URL="):
+            database_url = database_url[len("DATABASE_URL="):].strip()
+        else:
+            break
+    if database_url.startswith("postgres://"):
+        database_url = "postgresql://" + database_url[len("postgres://"):]
+    return database_url
+
+
+database_url = _normalise_database_url(os.getenv("DATABASE_URL", ""))
 app.config["SQLALCHEMY_DATABASE_URI"] = database_url or f"sqlite:///{(DATA_DIR / 'library.db').as_posix()}"
 app.config["PRODUCTION_DATABASE"] = bool(database_url)
 
