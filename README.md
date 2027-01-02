@@ -2,6 +2,18 @@
 
 A portfolio-ready Flask and SQLite library platform with a compatible command-line interface. The system supports physical lending, digital documents, student verification, reservations, renewals, overdue fines, reporting, backups and isolated demo data.
 
+## Problem and proposed solution
+
+Small libraries often track catalogue records, circulation, student eligibility and digital documents in separate spreadsheets or tools. This project brings those workflows into one role-based web application, with a local SQLite option and a PostgreSQL-compatible deployment path.
+
+## Objectives
+
+- Keep catalogue and circulation records in one application.
+- Enforce role-based access and student verification.
+- Track physical loans, reservations, renewals, overdue fines and digital reading progress.
+- Support local development without cloud credentials while allowing managed PostgreSQL and object storage in deployment.
+- Demonstrate secure file handling, database integrity, backups and isolated automated testing.
+
 ## Features
 
 - Super Admin, Librarian and Student roles; legacy `finance_admin` accounts remain supported.
@@ -43,6 +55,52 @@ Do not capture real user records, passwords, private uploads or production secre
 - `data/library.db`: local database; ignored by Git.
 - `scripts/seed_demo.py`: idempotent isolated demo seeder.
 - `tests/`: pytest suite using temporary database and upload paths.
+
+```mermaid
+flowchart LR
+    Browser[Browser and Jinja templates] --> Flask[Flask routes and authorization]
+    CLI[Preserved command-line interface] --> Library[Library service functions]
+    Flask --> Models[SQLAlchemy models]
+    Library --> Models
+    Models --> DB[(SQLite locally or PostgreSQL in deployment)]
+    Flask --> Files[Storage adapter]
+    Files --> Local[Local uploads]
+    Files --> Cloud[Optional Supabase Storage]
+    Flask --> BooksAPI[Optional Google Books API]
+```
+
+### Main data relationships
+
+Users authenticate separately from student library profiles. A student profile can have many transactions, reservations and reading-progress rows. A book can have many transactions, reservations and reading-progress rows. A transaction can have one fine. Partial unique indexes prevent duplicate active loans and duplicate pending reservations for a student/book pair.
+
+### Main user workflow
+
+```mermaid
+flowchart TD
+    Login[Register or log in] --> Role{Role}
+    Role -->|Student| Browse[Browse and search catalogue]
+    Browse --> Action{Available copy?}
+    Action -->|Yes| Borrow[Borrow or open digital book]
+    Action -->|No| Reserve[Place reservation]
+    Borrow --> Track[Track due date and reading progress]
+    Track --> Return[Return or request renewal]
+    Role -->|Librarian or Admin| Operate[Manage books, verification and circulation]
+    Operate --> Reports[Review reports and fines]
+    Role -->|Super Admin| Admin[Manage staff and protected operations]
+```
+
+### Technology choices
+
+| Technology | Purpose |
+| --- | --- |
+| Python and Flask | Server-rendered routes and application logic in a compact, explainable stack. |
+| SQLAlchemy and Flask-Migrate | Shared database model layer and reviewed schema revisions. |
+| SQLite | Self-contained local setup and isolated tests. |
+| PostgreSQL | Managed relational persistence for deployment. |
+| Jinja, HTML, CSS and JavaScript | Responsive server-rendered pages without a required frontend build pipeline. |
+| Flask-Login and Flask-WTF | Login sessions, CSRF protection and form handling. |
+| Optional Supabase Storage | Private digital-file storage and time-limited signed downloads. |
+| pytest | Regression coverage using isolated test databases. |
 
 ## Local Windows / VS Code setup
 
@@ -139,6 +197,8 @@ The test suite creates a separate temporary database and upload directory. It ne
 Covered workflows include authentication, roles, Super Admin bootstrap, book CRUD, borrowing, returning, renewals, reservations, fines, digital upload/download, reading progress, CSRF, backup and restore.
 
 The suite uses a temporary test database and does not test against `data/library.db`.
+
+The automated suite is route/service testing, not a substitute for checking the hosted layout in real browsers. No browser automation runner is currently included.
 
 ## Backup and restore
 
@@ -250,6 +310,38 @@ password setup/reset requires the Super Admin to enter a password and deliver
 it through an approved out-of-band channel. No email delivery service is
 configured. No automated browser runner is part of the project dependencies;
 use the manual viewport checklist in the QA report for 375px, 768px and 1366px.
+
+## Interview and portfolio notes
+
+### Application flow
+
+1. A user registers or logs in; Flask-Login loads the account and role checks guard protected routes.
+2. Staff maintain catalogue records and verify student profiles.
+3. Borrowing and reservation operations update records in database transactions; unique partial indexes protect key duplicate cases.
+4. Returns close loans and calculate eligible fines; students can review their circulation and reading state.
+5. Digital uploads use local storage in development or optional private Supabase Storage in deployment.
+
+### Resume summary
+
+Built a role-based hybrid library management application using Flask, SQLAlchemy, SQLite/PostgreSQL and optional Supabase Storage. Implemented catalogue management, student verification, circulation, reservations, renewals, fines, digital reading, protected backups, database integrity safeguards and isolated pytest coverage.
+
+### Likely interview questions
+
+**Why support SQLite and PostgreSQL?** SQLite makes local setup and tests self-contained; PostgreSQL supports managed deployment while SQLAlchemy keeps the model layer shared.
+
+**How are duplicate active loans prevented?** Application checks provide useful messages, while partial unique indexes enforce one active loan per student/book pair under competing requests.
+
+**How are passwords stored?** Werkzeug password hashing is used; plaintext passwords are not stored. Staff password setup/reset requires secure out-of-band delivery because no email service is configured.
+
+**How are digital files protected?** Upload validation and generated storage names are used; cloud downloads can use signed URLs. The service-role key remains server-side. Office formats use download fallback and EPUB support is a text fallback.
+
+**How is test data isolated?** Pytest configures temporary database and upload paths. Production services and the original local database are not test targets.
+
+**What would you improve next?** Add a shared rate-limit backend for multi-worker deployments, browser-driven responsive tests, a real password-delivery service, and broader EPUB rendering and accessibility checks.
+
+## Manual browser checklist
+
+When a browser runner is available, verify registration/login, role-specific dashboards, catalogue filters and pagination, add/edit/delete flows, borrowing/return/renewal/reservation, digital reading/download, form errors, navigation and console/network errors at 375px, 768px and 1366px. Use fictional demo accounts only and avoid real user records.
 
 ## Public repository safety
 
