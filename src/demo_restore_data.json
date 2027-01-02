@@ -1,0 +1,309 @@
+{
+  "source": "verified local demo_data/library.db, read-only extraction",
+  "version": 1,
+  "books": [
+    {
+      "source_id": 1,
+      "title": "The Clockwork Orchard",
+      "author": "Leela Hart",
+      "total_copies": 3,
+      "available_copies": 2,
+      "isbn": "9780000001001",
+      "publisher": null,
+      "publication_year": null,
+      "category": "Fiction",
+      "description": "A fictional demo novel about an orchard of mechanical trees.",
+      "cover_url": null,
+      "digital_filename": null,
+      "digital_original_name": null
+    },
+    {
+      "source_id": 2,
+      "title": "Flask Field Notes",
+      "author": "Devika Stone",
+      "total_copies": 2,
+      "available_copies": 1,
+      "isbn": "9780000001002",
+      "publisher": null,
+      "publication_year": null,
+      "category": "Technology",
+      "description": "A fictional guide to building small web systems.",
+      "cover_url": null,
+      "digital_filename": "demo-flask-field-notes.pdf",
+      "digital_original_name": "Flask Field Notes.pdf"
+    },
+    {
+      "source_id": 3,
+      "title": "Mango Season Algorithms",
+      "author": "Kiran Vale",
+      "total_copies": 0,
+      "available_copies": 0,
+      "isbn": "9780000001003",
+      "publisher": null,
+      "publication_year": null,
+      "category": "Technology",
+      "description": "A fictional digital-only algorithms handbook.",
+      "cover_url": null,
+      "digital_filename": "demo-mango-season-algorithms.epub",
+      "digital_original_name": "Mango Season Algorithms.epub"
+    },
+    {
+      "source_id": 4,
+      "title": "Rivers of Data",
+      "author": "Anaya Brooks",
+      "total_copies": 2,
+      "available_copies": 2,
+      "isbn": "9780000001004",
+      "publisher": null,
+      "publication_year": null,
+      "category": "Data",
+      "description": "A fictional introduction to data literacy.",
+      "cover_url": null,
+      "digital_filename": "demo-rivers-of-data.txt",
+      "digital_original_name": "Rivers of Data.txt"
+    },
+    {
+      "source_id": 5,
+      "title": "Quiet Systems",
+      "author": "Mohan Reed",
+      "total_copies": 4,
+      "available_copies": 4,
+      "isbn": "9780000001005",
+      "publisher": null,
+      "publication_year": null,
+      "category": "Engineering",
+      "description": "A fictional systems engineering title.",
+      "cover_url": null,
+      "digital_filename": null,
+      "digital_original_name": null
+    },
+    {
+      "source_id": 6,
+      "title": "The Paper Kite Atlas",
+      "author": "Sana Wells",
+      "total_copies": 2,
+      "available_copies": 2,
+      "isbn": "9780000001006",
+      "publisher": null,
+      "publication_year": null,
+      "category": "Travel",
+      "description": "A fictional atlas for young explorers.",
+      "cover_url": null,
+      "digital_filename": "demo-the-paper-kite-atlas.txt",
+      "digital_original_name": "The Paper Kite Atlas.txt"
+    },
+    {
+      "source_id": 7,
+      "title": "Signals from Sundarban",
+      "author": "Kabir Moss",
+      "total_copies": 0,
+      "available_copies": 0,
+      "isbn": "9780000001007",
+      "publisher": null,
+      "publication_year": null,
+      "category": "Nature",
+      "description": "A fictional field guide available digitally.",
+      "cover_url": null,
+      "digital_filename": "demo-signals-from-sundarban.docx",
+      "digital_original_name": "Signals from Sundarban.docx"
+    },
+    {
+      "source_id": 8,
+      "title": "Calculus of Rain",
+      "author": "Rhea Cole",
+      "total_copies": 3,
+      "available_copies": 3,
+      "isbn": "9780000001008",
+      "publisher": null,
+      "publication_year": null,
+      "category": "Science",
+      "description": "A fictional science title.",
+      "cover_url": null,
+      "digital_filename": null,
+      "digital_original_name": null
+    },
+    {
+      "source_id": 9,
+      "title": "Garden of Small Robots",
+      "author": "Om Das",
+      "total_copies": 2,
+      "available_copies": 2,
+      "isbn": "9780000001009",
+      "publisher": null,
+      "publication_year": null,
+      "category": "Technology",
+      "description": "A fictional robotics project book.",
+      "cover_url": null,
+      "digital_filename": "demo-garden-of-small-robots.pdf",
+      "digital_original_name": "Garden of Small Robots.pdf"
+    },
+    {
+      "source_id": 10,
+      "title": "Languages of Lanterns",
+      "author": "Maya Finch",
+      "total_copies": 2,
+      "available_copies": 2,
+      "isbn": "9780000001010",
+      "publisher": null,
+      "publication_year": null,
+      "category": "Languages",
+      "description": "A fictional language-learning book.",
+      "cover_url": null,
+      "digital_filename": null,
+      "digital_original_name": null
+    },
+    {
+      "source_id": 11,
+      "title": "Monsoon UX",
+      "author": "Ira Bloom",
+      "total_copies": 1,
+      "available_copies": 1,
+      "isbn": "9780000001011",
+      "publisher": null,
+      "publication_year": null,
+      "category": "Design",
+      "description": "A fictional user-experience handbook.",
+      "cover_url": null,
+      "digital_filename": "demo-monsoon-ux.odt",
+      "digital_original_name": "Monsoon UX.odt"
+    },
+    {
+      "source_id": 12,
+      "title": "Coconut Grove Networks",
+      "author": "Neel Harper",
+      "total_copies": 0,
+      "available_copies": 0,
+      "isbn": "9780000001012",
+      "publisher": null,
+      "publication_year": null,
+      "category": "Networking",
+      "description": "A fictional networking reference.",
+      "cover_url": null,
+      "digital_filename": "demo-coconut-grove-networks.txt",
+      "digital_original_name": "Coconut Grove Networks.txt"
+    }
+  ],
+  "students": [
+    {
+      "source_id": 1,
+      "name": "Mira Demo",
+      "email": "demo.student@example.com",
+      "verification_status": "Verified",
+      "external_id": "DEMO-STU-001",
+      "verified_at": "2026-12-01"
+    },
+    {
+      "source_id": 2,
+      "name": "Nila Kapoor",
+      "email": "nila.kapoor@example.com",
+      "verification_status": "Verified",
+      "external_id": "DEMO-STU-002",
+      "verified_at": "2026-12-01"
+    },
+    {
+      "source_id": 3,
+      "name": "Arjun Mehta",
+      "email": "arjun.mehta@example.com",
+      "verification_status": "Verified",
+      "external_id": "DEMO-STU-003",
+      "verified_at": "2026-12-01"
+    },
+    {
+      "source_id": 4,
+      "name": "Tara Bose",
+      "email": "tara.bose@example.com",
+      "verification_status": "Verified",
+      "external_id": "DEMO-STU-004",
+      "verified_at": "2026-12-01"
+    },
+    {
+      "source_id": 5,
+      "name": "Kabir Sen",
+      "email": "kabir.sen@example.com",
+      "verification_status": "Verified",
+      "external_id": "DEMO-STU-005",
+      "verified_at": "2026-12-01"
+    },
+    {
+      "source_id": 6,
+      "name": "Isha Roy",
+      "email": "isha.roy@example.com",
+      "verification_status": "Verified",
+      "external_id": "DEMO-STU-006",
+      "verified_at": "2026-12-01"
+    }
+  ],
+  "transactions": [
+    {
+      "source_id": 1,
+      "source_book_id": 1,
+      "source_student_id": 2,
+      "issue_date": "2026-11-01",
+      "due_date": "2026-11-22",
+      "return_date": null,
+      "status": "Issued",
+      "renewal_count": 0
+    },
+    {
+      "source_id": 2,
+      "source_book_id": 2,
+      "source_student_id": 1,
+      "issue_date": "2026-12-20",
+      "due_date": "2027-01-10",
+      "return_date": null,
+      "status": "Issued",
+      "renewal_count": 0
+    },
+    {
+      "source_id": 3,
+      "source_book_id": 5,
+      "source_student_id": 3,
+      "issue_date": "2026-10-01",
+      "due_date": "2026-10-22",
+      "return_date": "2026-10-25",
+      "status": "Returned",
+      "renewal_count": 0
+    }
+  ],
+  "fines": [
+    {
+      "source_id": 1,
+      "source_transaction_id": 1,
+      "amount": 72,
+      "paid": 0,
+      "created_at": "2026-12-29"
+    },
+    {
+      "source_id": 2,
+      "source_transaction_id": 3,
+      "amount": 4,
+      "paid": 1,
+      "created_at": "2026-12-29"
+    }
+  ],
+  "reservations": [
+    {
+      "source_id": 1,
+      "source_book_id": 1,
+      "source_student_id": 4,
+      "requested_at": "2026-12-28",
+      "status": "Pending"
+    }
+  ],
+  "reading_progress": [
+    {
+      "source_id": 1,
+      "source_book_id": 2,
+      "source_student_id": 1,
+      "progress_percent": 42,
+      "updated_at": "2026-12-29"
+    },
+    {
+      "source_id": 2,
+      "source_book_id": 3,
+      "source_student_id": 1,
+      "progress_percent": 75,
+      "updated_at": "2026-12-29"
+    }
+  ]
+}

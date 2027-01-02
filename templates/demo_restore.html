@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}Restore demo data{% endblock %}
+{% block content %}
+<div class="page-header"><div><div class="eyebrow">Super Admin / data tools</div><h1 class="page-title">Restore verified demo data</h1><p class="page-intro">Adds only missing records from the recovered local demo snapshot. Existing users and matching records are left unchanged.</p></div></div>
+<section class="surface surface-body mb-4">
+  <h2 class="h4">Import plan</h2>
+  <div class="table-responsive"><table class="table align-middle"><thead><tr><th>Record type</th><th>Will add</th><th>Will skip</th></tr></thead><tbody>
+  {% for kind, count in plan.planned.items() %}<tr><td>{{ kind|replace('_',' ')|title }}</td><td>{{ count }}</td><td>{{ plan.skipped[kind] }}</td></tr>{% endfor %}
+  </tbody></table></div>
+  {% if plan.existing_details %}<h3 class="h6 mt-3">Existing records that will be skipped</h3><ul>{% for detail in plan.existing_details %}<li>{{ detail }}</li>{% endfor %}</ul>{% else %}<p class="text-success">No matching demo records currently exist; the source records above are eligible for insertion.</p>{% endif %}
+  <p class="text-muted">{{ plan.digital_assets_not_uploaded }} digital files are present in the local demo uploads but will not be sent to production storage. Demo login users are not imported. Existing real users, passwords, roles and active states are never changed.</p>
+</section>
+<section class="surface surface-body"><h2 class="h4">Confirm the one-time import</h2><p>Review the counts above. Import uses one database transaction and can be run again without adding duplicates.</p><form method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><label class="form-label" for="confirmation">Type <code>RESTORE VERIFIED DEMO DATA</code> to confirm</label><input class="form-control mb-3" id="confirmation" name="confirmation" autocomplete="off" required><button class="btn btn-primary" type="submit">Import missing demo records</button></form></section>
+{% endblock %}

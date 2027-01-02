@@ -101,6 +101,19 @@ isolated local `demo_data/` SQLite database and `demo_uploads/` directory; it
 cannot seed Neon. Render does not run this seeder during startup. Do not add it
 to the Render start command.
 
+### Restoring the recovered demo catalogue to production
+
+`src/demo_restore_data.json` is a read-only extraction from the existing local
+`demo_data/library.db`; it contains no user table or password data. It records
+12 books, 6 fictional student profiles, 3 transactions, 2 fines, 1 reservation
+and 2 reading-progress rows. The production-only restore page is available to
+the Super Admin at `/admin/demo-data`. It previews inserts and skips, then
+requires CSRF and the exact typed confirmation before adding only missing
+records in one transaction. It never updates users or matching records. The
+8 referenced demo digital files are not uploaded to Supabase and demo login
+users are not imported. The Super Admin must review the page and explicitly
+submit the import; deployment and startup do not perform it.
+
 ### One-time production Super Admin setup
 
 Render keeps `LIBRARY_ENABLE_SUPER_ADMIN_SETUP=0` by default. To bootstrap an

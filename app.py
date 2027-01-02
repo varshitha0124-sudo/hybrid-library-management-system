@@ -668,6 +668,37 @@ def reset_user_password(user_id):
     return redirect(url_for("manage_users"))
 
 
+@app.route("/admin/demo-data", methods=["GET", "POST"])
+@login_required
+def restore_demo_data():
+    if current_user.role != "super_admin":
+        flash("Only the Super Admin can restore demo data.", "danger")
+        return redirect(url_for("dashboard"))
+
+    from src.demo_restore import preview_demo_restore, restore_demo_records
+
+    if request.method == "GET":
+        try:
+            return render_template("demo_restore.html", plan=preview_demo_restore())
+        except SQLAlchemyError:
+            db.session.rollback()
+            return "Demo restore preview is temporarily unavailable.", 503
+
+    if request.form.get("confirmation", "") != "RESTORE VERIFIED DEMO DATA":
+        flash("Enter the exact confirmation phrase shown before importing.", "warning")
+        return redirect(url_for("restore_demo_data"))
+    try:
+        counts = restore_demo_records(db)
+        db.session.commit()
+    except SQLAlchemyError:
+        db.session.rollback()
+        flash("Demo data import failed. No partial import was committed.", "danger")
+        return redirect(url_for("restore_demo_data"))
+    summary = ", ".join(f"{count} {kind.replace('_', ' ')}" for kind, count in counts.items() if count)
+    flash(f"Demo import completed: {summary or 'no new records; all source records were already present or skipped'}.", "success")
+    return redirect(url_for("restore_demo_data"))
+
+
 # =====================================================
 # 9. DASHBOARD
 # =====================================================
